@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "b-*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-checks:
+    name: Rust checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install and verify pinned Rust toolchain
+        shell: bash
+        run: |
+          CHANNEL="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml | tr -d '\r')"
+          rustup toolchain install "${CHANNEL}" --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          rustfmt --version
+          cargo clippy --version
+
+      - name: Check formatting
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Fetch locked dependencies
+        shell: bash
+        run: cargo fetch --locked
+
+      - name: Run offline workspace tests
+        shell: bash
+        run: cargo test --workspace --locked --offline
+
+      - name: Verify CLI version output
+        shell: bash
+        run: |
+          VERSION_LINE="$(cargo run --locked --offline -p bookguard-cli -- --version | tr -d '\r')"
+          echo "CLI version: ${VERSION_LINE}"
+          WORKSPACE_VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
+          if [[ "${VERSION_LINE}" != "bookguard ${WORKSPACE_VERSION} ("* ]]; then
+            echo "CLI version output does not match workspace version ${WORKSPACE_VERSION}" >&2
+            exit 1
+          fi
+
+  repo-hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify pinned toolchain and locked metadata
+        shell: bash
+        run: |
+          CHANNEL="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml | tr -d '\r')"
+          rustup toolchain install "${CHANNEL}" --profile minimal --component rustfmt --component clippy
+          cargo fetch --locked
+          cargo metadata --locked --offline --format-version 1 > /dev/null
+
+      - name: Verify forbid(unsafe_code) across crate roots
+        shell: bash
+        run: |
+          for root in crates/*/src/lib.rs crates/*/src/main.rs; do
+            if [ -f "${root}" ]; then
+              if ! grep -Eq '^[[:space:]]*#!\[forbid\(unsafe_code\)\]' "${root}"; then
+                echo "Missing #![forbid(unsafe_code)] in ${root}" >&2
+                exit 1
+              fi
+            fi
+          done
+
+      - name: Verify commit hygiene (no Co-Authored-By trailers)
+        shell: bash
+        run: |
+          OFFENDING="$(git log --grep='^Co-Authored-By:' -i --format='%H %s')"
+          if [ -n "${OFFENDING}" ]; then
+            echo "Found forbidden Co-Authored-By trailer in commits:" >&2
+            echo "${OFFENDING}" >&2
+            exit 1
+          fi

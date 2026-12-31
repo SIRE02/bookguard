@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/bookguard-core",
+    "crates/bookguard-cli",
+]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.101.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,84 @@
+#![forbid(unsafe_code)]
+
+//! Pure synchronous, deterministic core engine for BookGuard.
+//!
+//! All book state, checksum verification, health state transitions, crash-safe
+//! journaling, replay, and fault injection live in this crate with zero async
+//! runtime or network dependencies.
+
+/// Workspace package version inherited across internal BookGuard crates.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Returns the BookGuard core workspace version string.
+#[must_use]
+pub const fn version() -> &'static str {
+    VERSION
+}
+
+/// Source-revision metadata embedded at build time so untagged dev builds
+/// never masquerade as releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildInfo {
+    pub version: &'static str,
+    pub git_sha: &'static str,
+    pub git_dirty: Option<bool>,
+}
+
+impl BuildInfo {
+    /// Formats a human-readable version line for CLI `--version` output.
+    #[must_use]
+    pub fn format_version_line(&self) -> String {
+        let dirty_label = match self.git_dirty {
+            Some(true) => "dirty",
+            Some(false) => "clean",
+            None => "unknown",
+        };
+        format!(
+            "bookguard {} ({}, {})",
+            self.version, self.git_sha, dirty_label
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_version_is_dev_prefixed() {
+        assert_eq!(version(), "0.1.0-dev");
+    }
+
+    #[test]
+    fn build_info_formats_clean_dirty_and_unknown_states() {
+        let clean = BuildInfo {
+            version: "0.1.0-dev",
+            git_sha: "e1085b6323cd",
+            git_dirty: Some(false),
+        };
+        assert_eq!(
+            clean.format_version_line(),
+            "bookguard 0.1.0-dev (e1085b6323cd, clean)"
+        );
+
+        let dirty = BuildInfo {
+            version: "0.1.0-dev",
+            git_sha: "e1085b6323cd",
+            git_dirty: Some(true),
+        };
+        assert_eq!(
+            dirty.format_version_line(),
+            "bookguard 0.1.0-dev (e1085b6323cd, dirty)"
+        );
+
+        let unknown = BuildInfo {
+            version: "0.1.0-dev",
+            git_sha: "unknown",
+            git_dirty: None,
+        };
+        assert_eq!(
+            unknown.format_version_line(),
+            "bookguard 0.1.0-dev (unknown, unknown)"
+        );
+    }
+}

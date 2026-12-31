@@ -1,0 +1,16 @@
+[package]
+name = "bookguard-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bookguard"
+path = "src/main.rs"
+
+[dependencies]
+bookguard-core = { path = "../bookguard-core" }
+
+[lints]
+workspace = true
