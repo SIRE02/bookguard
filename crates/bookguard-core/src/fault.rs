@@ -1,0 +1,1265 @@
+use std::error::Error;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::VERSION;
+use crate::book::{Level, OrderBook, Price, Quantity, Symbol};
+use crate::checksum::kraken_crc32;
+use crate::decimal::Decimal;
+use crate::error::BookError;
+use crate::journal::{
+    FRAME_HEADER_LEN, JournalError, JournalWriter, SessionManifest, SyncMode, read_journal_strict,
+    recover_journal,
+};
+use crate::replay::{ReplayError, ReplayReport, replay_events, replay_journal};
+use crate::state::{EngineConfig, EngineEvent};
+use crate::time::{EventTimestamps, ExchangeTimeNs, ReceiptTimeNs};
+
+/// Default deterministic seed for [`FaultSuiteReport`] and `bookguard demo`.
+pub const DEFAULT_FAULT_SEED: u64 = 2026_0319;
+
+/// Default maximum staleness threshold used by fault scenarios (5 seconds).
+pub const DEFAULT_FAULT_STALENESS_MS: u64 = 5_000;
+
+/// Default bounded L2 depth used by fault scenarios (Kraken top-10 checksum depth).
+pub const DEFAULT_FAULT_DEPTH: usize = 10;
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Deterministic 6-mode failure taxonomy exercised by BookGuard's offline fault injector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FaultMode {
+    /// Drops an interior live delta frame, forcing Kraken CRC32 divergence on the next delta.
+    DroppedDelta,
+    /// Swaps two adjacent deltas while preserving monotonic local receipt slots.
+    ReorderedDelta,
+    /// Corrupts a live delta's wire quantity while keeping the original wire CRC32 checksum.
+    CorruptedChecksum,
+    /// Injects a bid `>=` best ask with a recomputed valid Kraken CRC32 to exercise the crossed-book guard directly.
+    CrossedBook,
+    /// Injects a deterministic `Tick` exceeding `max_staleness` to exercise feed-staleness invalidation.
+    StaleFeed,
+    /// Truncates the trailing frame of a persisted `.bgj` journal mid-write and verifies quarantine-before-truncate recovery.
+    TornJournal,
+}
+
+impl FaultMode {
+    /// Canonical ordered list of all six supported fault modes.
+    pub const ALL: [Self; 6] = [
+        Self::DroppedDelta,
+        Self::ReorderedDelta,
+        Self::CorruptedChecksum,
+        Self::CrossedBook,
+        Self::StaleFeed,
+        Self::TornJournal,
+    ];
+
+    /// Stable CLI/JSON kebab-case identifier.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::DroppedDelta => "dropped-delta",
+            Self::ReorderedDelta => "reordered-delta",
+            Self::CorruptedChecksum => "corrupted-checksum",
+            Self::CrossedBook => "crossed-book",
+            Self::StaleFeed => "stale-feed",
+            Self::TornJournal => "torn-journal",
+        }
+    }
+
+    /// Short human-readable title.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DroppedDelta => "Dropped Delta",
+            Self::ReorderedDelta => "Reordered Delta",
+            Self::CorruptedChecksum => "Corrupted Checksum",
+            Self::CrossedBook => "Crossed Book (Valid CRC32)",
+            Self::StaleFeed => "Stale Feed Gap",
+            Self::TornJournal => "Mid-Write Journal Truncation",
+        }
+    }
+
+    /// Concise explanation of what the fault injects.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::DroppedDelta => {
+                "Drops an interior live delta frame so the successor delta's Kraken CRC32 diverges."
+            }
+            Self::ReorderedDelta => {
+                "Swaps two adjacent deltas across monotonic receipt slots so book state diverges before resync."
+            }
+            Self::CorruptedChecksum => {
+                "Corrupts a wire level quantity without updating the wire CRC32 checksum."
+            }
+            Self::CrossedBook => {
+                "Injects a bid above best ask with a recomputed valid CRC32 to prove the crossed-book guard fires independently."
+            }
+            Self::StaleFeed => {
+                "Advances deterministic clock past max_staleness without updates to trigger stale-feed invalidation."
+            }
+            Self::TornJournal => {
+                "Truncates a persisted binary journal mid-frame, quarantines the torn tail, and replays the recovered log."
+            }
+        }
+    }
+
+    /// Canonical failure mechanism that must be observed for this mode.
+    #[must_use]
+    pub const fn expected_detection(self) -> &'static str {
+        match self {
+            Self::DroppedDelta | Self::ReorderedDelta | Self::CorruptedChecksum => {
+                "checksum_mismatch"
+            }
+            Self::CrossedBook => "crossed_book",
+            Self::StaleFeed => "stale_feed",
+            Self::TornJournal => "torn_tail_quarantined",
+        }
+    }
+
+    /// Parses a CLI or config fault-mode slug (accepts kebab-case or snake_case).
+    pub fn parse(input: &str) -> Result<Self, FaultError> {
+        let normalized = input.trim().to_ascii_lowercase().replace('_', "-");
+        match normalized.as_str() {
+            "dropped-delta" => Ok(Self::DroppedDelta),
+            "reordered-delta" => Ok(Self::ReorderedDelta),
+            "corrupted-checksum" => Ok(Self::CorruptedChecksum),
+            "crossed-book" => Ok(Self::CrossedBook),
+            "stale-feed" => Ok(Self::StaleFeed),
+            "torn-journal" => Ok(Self::TornJournal),
+            _ => Err(FaultError::UnknownMode {
+                input: input.to_owned(),
+            }),
+        }
+    }
+}
+
+impl FromStr for FaultMode {
+    type Err = FaultError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for FaultMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+/// Errors produced when configuring or running a deterministic fault scenario.
+#[derive(Debug)]
+pub enum FaultError {
+    UnknownMode { input: String },
+    Book(BookError),
+    Journal(JournalError),
+    Replay(ReplayError),
+    Io(io::Error),
+    InvariantViolation { mode: FaultMode, detail: String },
+}
+
+impl fmt::Display for FaultError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownMode { input } => write!(
+                f,
+                "unknown fault mode {input:?} (expected one of: dropped-delta, reordered-delta, corrupted-checksum, crossed-book, stale-feed, torn-journal)"
+            ),
+            Self::Book(err) => write!(f, "fault injector book error: {err}"),
+            Self::Journal(err) => write!(f, "fault injector journal error: {err}"),
+            Self::Replay(err) => write!(f, "fault injector replay error: {err}"),
+            Self::Io(err) => write!(f, "fault injector I/O error: {err}"),
+            Self::InvariantViolation { mode, detail } => {
+                write!(f, "fault injector invariant violation ({mode}): {detail}")
+            }
+        }
+    }
+}
+
+impl Error for FaultError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::UnknownMode { .. } | Self::InvariantViolation { .. } => None,
+            Self::Book(err) => Some(err),
+            Self::Journal(err) => Some(err),
+            Self::Replay(err) => Some(err),
+            Self::Io(err) => Some(err),
+        }
+    }
+}
+
+impl From<BookError> for FaultError {
+    fn from(err: BookError) -> Self {
+        Self::Book(err)
+    }
+}
+
+impl From<JournalError> for FaultError {
+    fn from(err: JournalError) -> Self {
+        Self::Journal(err)
+    }
+}
+
+impl From<ReplayError> for FaultError {
+    fn from(err: ReplayError) -> Self {
+        Self::Replay(err)
+    }
+}
+
+impl From<io::Error> for FaultError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Deterministic specification for one fault-injection scenario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaultSpec {
+    pub mode: FaultMode,
+    pub seed: u64,
+    pub symbol: Symbol,
+    pub max_depth: Option<usize>,
+    pub max_staleness: Duration,
+}
+
+impl FaultSpec {
+    /// Creates a [`FaultSpec`] using default BookGuard depth (10) and staleness (5s).
+    #[must_use]
+    pub fn new(mode: FaultMode, seed: u64, symbol: Symbol) -> Self {
+        Self {
+            mode,
+            seed,
+            symbol,
+            max_depth: Some(DEFAULT_FAULT_DEPTH),
+            max_staleness: Duration::from_millis(DEFAULT_FAULT_STALENESS_MS),
+        }
+    }
+
+    /// Returns the matching [`EngineConfig`] for this scenario.
+    #[must_use]
+    pub fn engine_config(&self) -> EngineConfig {
+        EngineConfig::new(self.symbol.clone(), self.max_depth, self.max_staleness)
+    }
+}
+
+/// Deterministic persistence-recovery metrics reported for [`FaultMode::TornJournal`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalRecoverySummary {
+    pub committed_frames_before_crash: u64,
+    pub committed_bytes_before_crash: u64,
+    pub truncated_bytes: u64,
+    pub quarantined_bytes: u64,
+    pub quarantine_exact_match: bool,
+    pub strict_read_rejected: bool,
+    pub tail_reason: String,
+    pub recovered_frames: u64,
+    pub recovered_bytes: u64,
+    pub manifest_verified: bool,
+}
+
+/// Deterministic verification report for one executed fault scenario.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultScenarioReport {
+    pub mode: FaultMode,
+    pub mode_label: String,
+    pub description: String,
+    pub seed: u64,
+    pub symbol: String,
+    pub expected_detection: String,
+    pub detected: bool,
+    pub recovered: bool,
+    pub double_replay_identical: bool,
+    pub passed: bool,
+    pub journal_recovery: Option<JournalRecoverySummary>,
+    pub replay: ReplayReport,
+}
+
+/// Aggregated deterministic verification report across one or more fault scenarios.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultSuiteReport {
+    pub engine_version: String,
+    pub seed: u64,
+    pub symbol: String,
+    pub scenarios_run: usize,
+    pub faults_detected: usize,
+    pub faults_recovered: usize,
+    pub total_non_live_leaks: u64,
+    pub all_deterministic: bool,
+    pub all_passed: bool,
+    pub scenarios: Vec<FaultScenarioReport>,
+}
+
+impl FaultSuiteReport {
+    /// Formats a concise, engineer-readable offline demo report.
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "BookGuard Offline Fault-Injection Demo ({} | symbol={} | seed={})",
+            self.engine_version, self.symbol, self.seed
+        ));
+        lines.push("=".repeat(78));
+
+        for (idx, sc) in self.scenarios.iter().enumerate() {
+            let status = if sc.passed { "PASS" } else { "FAIL" };
+            lines.push(format!(
+                "[{}/{}] {} ({}) — {}",
+                idx + 1,
+                self.scenarios_run,
+                sc.mode_label,
+                sc.mode.slug(),
+                status
+            ));
+            lines.push(format!("  Fault:       {}", sc.description));
+
+            if let Some(ref jr) = sc.journal_recovery {
+                lines.push(format!(
+                    "  Crash cut:   truncated={}B quarantined={}B (exact_match={}, strict_rejected={}) reason={}",
+                    jr.truncated_bytes,
+                    jr.quarantined_bytes,
+                    jr.quarantine_exact_match,
+                    jr.strict_read_rejected,
+                    jr.tail_reason
+                ));
+                lines.push(format!(
+                    "  Recovery:    {}/{} committed frames intact ({}B), manifest_verified={}, final_state={}",
+                    jr.recovered_frames,
+                    jr.committed_frames_before_crash,
+                    jr.recovered_bytes,
+                    jr.manifest_verified,
+                    sc.replay.final_state
+                ));
+            } else if let Some(ref inv) = sc.replay.first_invalidation {
+                lines.push(format!(
+                    "  Divergence:  seq={} at={}ns ({} -> {}) cause={}",
+                    inv.seq, inv.at_ns, inv.from, inv.to, inv.cause
+                ));
+                lines.push(format!(
+                    "  Recovery:    resyncs={} final_state={}",
+                    sc.replay.stats.resyncs_completed, sc.replay.final_state
+                ));
+            } else {
+                lines.push("  Divergence:  none".to_owned());
+            }
+
+            lines.push(format!(
+                "  Quotes:      emitted={} suppressed={} non_live_leaks={}",
+                sc.replay.stats.quotes_emitted,
+                sc.replay.stats.quotes_suppressed,
+                sc.replay.stats.non_live_quotes_emitted
+            ));
+            lines.push(format!(
+                "  Determinism: double_replay_identical={} trace_sha256={}",
+                sc.double_replay_identical, sc.replay.trace_sha256
+            ));
+        }
+
+        lines.push("=".repeat(78));
+        lines.push(format!(
+            "Summary: {}/{} detected | {}/{} recovered | non_live_leaks={} | deterministic={} | verdict={}",
+            self.faults_detected,
+            self.scenarios_run,
+            self.faults_recovered,
+            self.scenarios_run,
+            self.total_non_live_leaks,
+            self.all_deterministic,
+            if self.all_passed { "PASS" } else { "FAIL" }
+        ));
+        lines.join("\n")
+    }
+}
+
+/// Pure-Rust deterministic SplitMix64 PRNG (zero external RNG dependencies, identical
+/// across all platforms and Rust releases).
+#[derive(Debug, Clone)]
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper_exclusive: u64) -> u64 {
+        debug_assert!(upper_exclusive > 0);
+        self.next_u64() % upper_exclusive
+    }
+}
+
+/// RAII temporary workspace directory for [`FaultMode::TornJournal`] execution.
+struct ScopedTempDir {
+    path: PathBuf,
+}
+
+impl ScopedTempDir {
+    fn new(prefix: &str, seed: u64) -> io::Result<Self> {
+        let pid = std::process::id();
+        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{seed:016x}_{seq}"));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Deterministic clean synthetic session used as the ground-truth baseline before fault injection.
+#[derive(Debug, Clone)]
+struct CleanSession {
+    connect: EngineEvent,
+    snapshot: EngineEvent,
+    deltas: Vec<EngineEvent>,
+    /// Ground-truth book state immediately before each delta `deltas[i]`.
+    book_before_delta: Vec<OrderBook>,
+    /// Ground-truth book state immediately after all `deltas`.
+    final_book: OrderBook,
+    /// Last receipt timestamp used in `deltas`.
+    last_receipt_ns: u64,
+}
+
+fn price_from_cents(cents: u128) -> Result<Price, BookError> {
+    Price::new(Decimal::from_parts(cents, 2)?)
+}
+
+fn qty_from_micros(units_1e8: u128) -> Result<Quantity, BookError> {
+    Ok(Quantity::new(Decimal::from_parts(units_1e8, 8)?))
+}
+
+fn build_clean_session(
+    symbol: &Symbol,
+    seed: u64,
+    max_depth: Option<usize>,
+    delta_count: usize,
+) -> Result<CleanSession, BookError> {
+    let mut rng = SplitMix64::new(seed ^ 0x51A7_2026_B006_CAFE);
+    let depth = max_depth.unwrap_or(DEFAULT_FAULT_DEPTH).max(10);
+
+    // Base best bid in [90_000.00, 99_000.00] cents, best ask = best_bid + 0.20..=0.50.
+    let base_bid_cents: u128 = 9_000_000 + u128::from(rng.gen_range(900_000));
+    let spread_cents: u128 = 20 + u128::from(rng.gen_range(31));
+    let base_ask_cents: u128 = base_bid_cents + spread_cents;
+
+    let mut initial_bids = Vec::with_capacity(depth);
+    let mut initial_asks = Vec::with_capacity(depth);
+    for i in 0..depth {
+        let offset = (i as u128) * 50; // $0.50 tick spacing
+        let bid_price = price_from_cents(base_bid_cents - offset)?;
+        let ask_price = price_from_cents(base_ask_cents + offset)?;
+        let bid_qty = qty_from_micros(50_000_000 + u128::from(rng.gen_range(400_000_000)))?;
+        let ask_qty = qty_from_micros(50_000_000 + u128::from(rng.gen_range(400_000_000)))?;
+        initial_bids.push(Level::new(bid_price, bid_qty));
+        initial_asks.push(Level::new(ask_price, ask_qty));
+    }
+
+    let mut book = OrderBook::new(symbol.clone(), max_depth)?;
+    book.apply_snapshot(initial_bids.iter().copied(), initial_asks.iter().copied())?;
+    let snap_crc = kraken_crc32(&book);
+
+    let connect_ns: u64 = 1_000_000_000;
+    let snap_exch_ns: u64 = 1_000_000_000;
+    let snap_rcpt_ns: u64 = 1_001_000_000;
+
+    let connect = EngineEvent::Connect {
+        at: ReceiptTimeNs::new(connect_ns),
+    };
+    let snapshot = EngineEvent::Snapshot {
+        symbol: symbol.clone(),
+        timestamps: EventTimestamps::new(
+            ExchangeTimeNs::new(snap_exch_ns),
+            ReceiptTimeNs::new(snap_rcpt_ns),
+        ),
+        bids: initial_bids.clone(),
+        asks: initial_asks.clone(),
+        checksum: snap_crc,
+    };
+
+    let mut deltas = Vec::with_capacity(delta_count);
+    let mut book_before_delta = Vec::with_capacity(delta_count);
+    let mut last_receipt_ns = snap_rcpt_ns;
+
+    // Alternating sides (even index -> bid, odd index -> ask) inside the top-5 levels
+    // with strictly distinct new quantities guarantees every delta mutates Kraken's
+    // top-10 CRC32 input and adjacent deltas modify disjoint book sides.
+    for idx in 0..delta_count {
+        book_before_delta.push(book.clone());
+        let exch_ns = snap_exch_ns + ((idx as u64 + 1) * 250_000_000);
+        let rcpt_ns = exch_ns + 1_000_000;
+        last_receipt_ns = rcpt_ns;
+
+        let level_idx = (idx / 2) % 5;
+        let is_bid = idx % 2 == 0;
+        let target_price = if is_bid {
+            initial_bids[level_idx].price
+        } else {
+            initial_asks[level_idx].price
+        };
+
+        let existing_qty = if is_bid {
+            book.bids()
+                .find(|l| l.price == target_price)
+                .map(|l| l.qty.as_decimal().mantissa())
+                .unwrap_or(0)
+        } else {
+            book.asks()
+                .find(|l| l.price == target_price)
+                .map(|l| l.qty.as_decimal().mantissa())
+                .unwrap_or(0)
+        };
+
+        let mut new_units = 25_000_000 + u128::from(rng.gen_range(500_000_000));
+        if new_units == existing_qty {
+            new_units += 10_000;
+        }
+        let level = Level::new(target_price, qty_from_micros(new_units)?);
+
+        let (delta_bids, delta_asks) = if is_bid {
+            (vec![level], Vec::new())
+        } else {
+            (Vec::new(), vec![level])
+        };
+
+        book.apply_delta(delta_bids.iter().copied(), delta_asks.iter().copied());
+        let crc = kraken_crc32(&book);
+
+        deltas.push(EngineEvent::Delta {
+            symbol: symbol.clone(),
+            timestamps: EventTimestamps::new(
+                ExchangeTimeNs::new(exch_ns),
+                ReceiptTimeNs::new(rcpt_ns),
+            ),
+            bids: delta_bids,
+            asks: delta_asks,
+            checksum: crc,
+        });
+    }
+
+    Ok(CleanSession {
+        connect,
+        snapshot,
+        deltas,
+        book_before_delta,
+        final_book: book,
+        last_receipt_ns,
+    })
+}
+
+/// Appends a deterministic recovery sequence (`RequestResync`, fresh valid `Snapshot`,
+/// and two post-recovery live `Delta`s) onto `events`.
+fn append_recovery_tail(
+    events: &mut Vec<EngineEvent>,
+    symbol: &Symbol,
+    base_book: &OrderBook,
+    start_receipt_ns: u64,
+    seed: u64,
+) -> Result<(), BookError> {
+    let mut rng = SplitMix64::new(seed ^ 0x4EC0_0E47_1234_5678);
+    let resync_ns = start_receipt_ns + 250_000_000;
+    events.push(EngineEvent::RequestResync {
+        at: ReceiptTimeNs::new(resync_ns),
+    });
+
+    let mut recovered_book = base_book.clone();
+    let snap_bids: Vec<Level> = recovered_book.bids().copied().collect();
+    let snap_asks: Vec<Level> = recovered_book.asks().copied().collect();
+    let snap_crc = kraken_crc32(&recovered_book);
+    let snap_exch_ns = resync_ns + 200_000_000;
+    let snap_rcpt_ns = snap_exch_ns + 1_000_000;
+
+    events.push(EngineEvent::Snapshot {
+        symbol: symbol.clone(),
+        timestamps: EventTimestamps::new(
+            ExchangeTimeNs::new(snap_exch_ns),
+            ReceiptTimeNs::new(snap_rcpt_ns),
+        ),
+        bids: snap_bids.clone(),
+        asks: snap_asks.clone(),
+        checksum: snap_crc,
+    });
+
+    for step in 0..2u64 {
+        let exch_ns = snap_exch_ns + ((step + 1) * 250_000_000);
+        let rcpt_ns = exch_ns + 1_000_000;
+        let is_bid = step % 2 == 0;
+        let target_price = if is_bid {
+            snap_bids[0].price
+        } else {
+            snap_asks[0].price
+        };
+        let qty = qty_from_micros(75_000_000 + u128::from(rng.gen_range(300_000_000)))?;
+        let lvl = Level::new(target_price, qty);
+        let (bids, asks) = if is_bid {
+            (vec![lvl], Vec::new())
+        } else {
+            (Vec::new(), vec![lvl])
+        };
+        recovered_book.apply_delta(bids.iter().copied(), asks.iter().copied());
+        let crc = kraken_crc32(&recovered_book);
+
+        events.push(EngineEvent::Delta {
+            symbol: symbol.clone(),
+            timestamps: EventTimestamps::new(
+                ExchangeTimeNs::new(exch_ns),
+                ReceiptTimeNs::new(rcpt_ns),
+            ),
+            bids,
+            asks,
+            checksum: crc,
+        });
+    }
+
+    Ok(())
+}
+
+/// Generates a deterministic clean synthetic event sequence with zero faults.
+pub fn generate_clean_events(
+    symbol: &Symbol,
+    seed: u64,
+    max_depth: Option<usize>,
+    delta_count: usize,
+) -> Result<Vec<EngineEvent>, BookError> {
+    let session = build_clean_session(symbol, seed, max_depth, delta_count)?;
+    let mut events = Vec::with_capacity(2 + session.deltas.len());
+    events.push(session.connect);
+    events.push(session.snapshot);
+    events.extend(session.deltas);
+    Ok(events)
+}
+
+/// Builds the fault-injected event stream for stream-level fault modes
+/// (`DroppedDelta`, `ReorderedDelta`, `CorruptedChecksum`, `CrossedBook`, `StaleFeed`).
+pub fn build_fault_events(spec: &FaultSpec) -> Result<Vec<EngineEvent>, FaultError> {
+    let session = build_clean_session(&spec.symbol, spec.seed, spec.max_depth, 6)?;
+    let mut events = Vec::with_capacity(14);
+    events.push(session.connect);
+    events.push(session.snapshot);
+
+    match spec.mode {
+        FaultMode::DroppedDelta => {
+            // Keep D0, D1; drop D2; emit D3, D4, D5 so D3 triggers ChecksumMismatch
+            // and D4/D5 are suppressed while Invalidated.
+            events.push(session.deltas[0].clone());
+            events.push(session.deltas[1].clone());
+
+            // Guard against a theoretical 1-in-2^32 CRC32 collision between
+            // (book_after_D1 + D3) and (book_after_D2 + D3).
+            let mut d3 = session.deltas[3].clone();
+            if let EngineEvent::Delta {
+                bids,
+                asks,
+                checksum,
+                ..
+            } = &mut d3
+            {
+                let mut probe = session.book_before_delta[2].clone();
+                probe.apply_delta(bids.iter().copied(), asks.iter().copied());
+                if kraken_crc32(&probe) == *checksum {
+                    *checksum ^= 1;
+                }
+            }
+            events.push(d3);
+            events.push(session.deltas[4].clone());
+            events.push(session.deltas[5].clone());
+
+            append_recovery_tail(
+                &mut events,
+                &spec.symbol,
+                &session.final_book,
+                session.last_receipt_ns,
+                spec.seed,
+            )?;
+        }
+        FaultMode::ReorderedDelta => {
+            // Keep D0, D1; swap D2 and D3 while preserving monotonic receipt_ns slots
+            // so the engine observes book/checksum divergence rather than clock regression.
+            events.push(session.deltas[0].clone());
+            events.push(session.deltas[1].clone());
+
+            let mut d2 = session.deltas[2].clone();
+            let mut d3 = session.deltas[3].clone();
+            let d2_rcpt = d2.receipt_time();
+            let d3_rcpt = d3.receipt_time();
+
+            if let EngineEvent::Delta {
+                timestamps,
+                bids,
+                asks,
+                checksum,
+                ..
+            } = &mut d3
+            {
+                timestamps.receipt = d2_rcpt;
+                let mut probe = session.book_before_delta[2].clone();
+                probe.apply_delta(bids.iter().copied(), asks.iter().copied());
+                if kraken_crc32(&probe) == *checksum {
+                    *checksum ^= 1;
+                }
+            }
+            if let EngineEvent::Delta { timestamps, .. } = &mut d2 {
+                timestamps.receipt = d3_rcpt;
+            }
+
+            events.push(d3);
+            events.push(d2);
+            events.push(session.deltas[4].clone());
+            events.push(session.deltas[5].clone());
+
+            append_recovery_tail(
+                &mut events,
+                &spec.symbol,
+                &session.final_book,
+                session.last_receipt_ns,
+                spec.seed,
+            )?;
+        }
+        FaultMode::CorruptedChecksum => {
+            // Keep D0, D1; corrupt D2's wire quantity while retaining its original wire CRC32.
+            events.push(session.deltas[0].clone());
+            events.push(session.deltas[1].clone());
+
+            let mut corrupted_d2 = session.deltas[2].clone();
+            if let EngineEvent::Delta {
+                bids,
+                asks,
+                checksum,
+                ..
+            } = &mut corrupted_d2
+            {
+                if let Some(first_bid) = bids.first_mut() {
+                    let bumped = first_bid.qty.as_decimal().mantissa().saturating_add(10_000);
+                    first_bid.qty = qty_from_micros(bumped)?;
+                }
+                let mut probe = session.book_before_delta[2].clone();
+                probe.apply_delta(bids.iter().copied(), asks.iter().copied());
+                if kraken_crc32(&probe) == *checksum {
+                    *checksum ^= 1;
+                }
+            }
+            events.push(corrupted_d2);
+            events.push(session.deltas[3].clone());
+            events.push(session.deltas[4].clone());
+            events.push(session.deltas[5].clone());
+
+            append_recovery_tail(
+                &mut events,
+                &spec.symbol,
+                &session.final_book,
+                session.last_receipt_ns,
+                spec.seed,
+            )?;
+        }
+        FaultMode::CrossedBook => {
+            // Keep D0, D1; replace D2 with a crossed bid (>= best_ask) whose CRC32
+            // is recomputed validly so the CrossedBook guard fires independently of CRC32.
+            events.push(session.deltas[0].clone());
+            events.push(session.deltas[1].clone());
+
+            let mut crossed_book = session.book_before_delta[2].clone();
+            let best_ask =
+                crossed_book
+                    .best_ask()
+                    .ok_or_else(|| FaultError::InvariantViolation {
+                        mode: FaultMode::CrossedBook,
+                        detail: "baseline book unexpectedly missing best ask".to_owned(),
+                    })?;
+            let crossed_price_cents = best_ask.price.as_decimal().mantissa().saturating_add(10);
+            let crossed_bid = Level::new(
+                price_from_cents(crossed_price_cents)?,
+                qty_from_micros(125_000_000)?,
+            );
+            crossed_book.apply_delta([crossed_bid], std::iter::empty());
+            let valid_crossed_crc = kraken_crc32(&crossed_book);
+
+            let d2_timestamps = match &session.deltas[2] {
+                EngineEvent::Delta { timestamps, .. } => *timestamps,
+                _ => unreachable!("delta list contains only deltas"),
+            };
+
+            events.push(EngineEvent::Delta {
+                symbol: spec.symbol.clone(),
+                timestamps: d2_timestamps,
+                bids: vec![crossed_bid],
+                asks: Vec::new(),
+                checksum: valid_crossed_crc,
+            });
+            events.push(session.deltas[3].clone());
+            events.push(session.deltas[4].clone());
+            events.push(session.deltas[5].clone());
+
+            append_recovery_tail(
+                &mut events,
+                &spec.symbol,
+                &session.final_book,
+                session.last_receipt_ns,
+                spec.seed,
+            )?;
+        }
+        FaultMode::StaleFeed => {
+            // Keep D0, D1, D2; inject a deterministic Tick past max_staleness,
+            // then a suppressed post-gap delta, then clean resync recovery.
+            events.push(session.deltas[0].clone());
+            events.push(session.deltas[1].clone());
+            events.push(session.deltas[2].clone());
+
+            let last_live_rcpt = session.deltas[2].receipt_time().as_nanos();
+            let limit_ns = u64::try_from(spec.max_staleness.as_nanos()).unwrap_or(u64::MAX);
+            let stale_tick_ns = last_live_rcpt
+                .saturating_add(limit_ns)
+                .saturating_add(1_000_000_000);
+            events.push(EngineEvent::Tick {
+                now: ReceiptTimeNs::new(stale_tick_ns),
+            });
+
+            // A post-invalidation delta that must be suppressed while Invalidated.
+            let mut suppressed_delta = session.deltas[3].clone();
+            let post_gap_exch = stale_tick_ns + 99_000_000;
+            let post_gap_rcpt = stale_tick_ns + 100_000_000;
+            if let EngineEvent::Delta { timestamps, .. } = &mut suppressed_delta {
+                *timestamps = EventTimestamps::new(
+                    ExchangeTimeNs::new(post_gap_exch),
+                    ReceiptTimeNs::new(post_gap_rcpt),
+                );
+            }
+            events.push(suppressed_delta);
+
+            append_recovery_tail(
+                &mut events,
+                &spec.symbol,
+                &session.final_book,
+                post_gap_rcpt,
+                spec.seed,
+            )?;
+        }
+        FaultMode::TornJournal => {
+            // Clean stream whose persistence layer undergoes deterministic mid-write truncation.
+            events.extend(session.deltas);
+        }
+    }
+
+    Ok(events)
+}
+
+/// Executes one deterministic fault scenario, verifies exact fault detection,
+/// zero non-live quote emission, recovery, and bit-identical double replay.
+pub fn run_fault_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, FaultError> {
+    match spec.mode {
+        FaultMode::TornJournal => run_torn_journal_scenario(spec),
+        _ => run_stream_fault_scenario(spec),
+    }
+}
+
+fn run_stream_fault_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, FaultError> {
+    let events = build_fault_events(spec)?;
+    let config = spec.engine_config();
+
+    let report_a = replay_events(config.clone(), events.clone())?;
+    let report_b = replay_events(config, events)?;
+    let double_replay_identical =
+        report_a == report_b && report_a.trace_sha256 == report_b.trace_sha256;
+
+    let detected = match spec.mode {
+        FaultMode::DroppedDelta | FaultMode::ReorderedDelta | FaultMode::CorruptedChecksum => {
+            report_a
+                .first_invalidation
+                .as_ref()
+                .is_some_and(|inv| inv.cause.starts_with("checksum_mismatch("))
+                && report_a.stats.checksum_mismatches >= 1
+                && report_a.stats.quotes_suppressed >= 1
+        }
+        FaultMode::CrossedBook => {
+            report_a
+                .first_invalidation
+                .as_ref()
+                .is_some_and(|inv| inv.cause.starts_with("crossed_book("))
+                && report_a.stats.crossed_books >= 1
+                && report_a.stats.checksum_mismatches == 0
+                && report_a.stats.quotes_suppressed >= 1
+        }
+        FaultMode::StaleFeed => {
+            report_a
+                .first_invalidation
+                .as_ref()
+                .is_some_and(|inv| inv.cause.starts_with("stale_feed("))
+                && report_a.stats.stale_events >= 1
+                && report_a.stats.quotes_suppressed >= 1
+        }
+        FaultMode::TornJournal => unreachable!(),
+    };
+
+    let recovered = report_a.final_state == "Live"
+        && report_a.stats.resyncs_completed >= 1
+        && report_a.last_quote.is_some();
+    let zero_leaks = report_a.stats.non_live_quotes_emitted == 0;
+    let passed = detected && recovered && zero_leaks && double_replay_identical;
+
+    Ok(FaultScenarioReport {
+        mode: spec.mode,
+        mode_label: spec.mode.label().to_owned(),
+        description: spec.mode.description().to_owned(),
+        seed: spec.seed,
+        symbol: spec.symbol.as_str().to_owned(),
+        expected_detection: spec.mode.expected_detection().to_owned(),
+        detected,
+        recovered,
+        double_replay_identical,
+        passed,
+        journal_recovery: None,
+        replay: report_a,
+    })
+}
+
+fn run_torn_journal_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, FaultError> {
+    // Generate 7 deltas: first 6 (8 total frames with Connect+Snapshot) are cleanly committed;
+    // the 7th delta (frame seq 8) is truncated mid-write to simulate a power-loss crash.
+    let session = build_clean_session(&spec.symbol, spec.seed, spec.max_depth, 7)?;
+    let committed_events: Vec<EngineEvent> = std::iter::once(session.connect)
+        .chain(std::iter::once(session.snapshot))
+        .chain(session.deltas[..6].iter().cloned())
+        .collect();
+    let crashed_tail_event = &session.deltas[6];
+
+    let temp_dir = ScopedTempDir::new("bookguard_fault_torn", spec.seed)?;
+    let journal_path = temp_dir.path().join("session.bgj");
+    let manifest_path = temp_dir.path().join("session.manifest.json");
+
+    let (committed_frames, committed_bytes, trailing_frame_len) = {
+        let mut writer = JournalWriter::create_new(&journal_path, SyncMode::AlwaysFsync)?;
+        for ev in &committed_events {
+            writer.append_event(ev)?;
+        }
+        let committed_frames = writer.next_seq();
+        let committed_bytes = writer.bytes_written();
+        let receipt = writer.append_event(crashed_tail_event)?;
+        (committed_frames, committed_bytes, receipt.frame_bytes)
+    };
+
+    if trailing_frame_len <= FRAME_HEADER_LEN as u64 + 1 {
+        return Err(FaultError::InvariantViolation {
+            mode: FaultMode::TornJournal,
+            detail: format!("trailing frame too short to tear: {trailing_frame_len}"),
+        });
+    }
+
+    // Even seeds cut mid-header (1..16 bytes); odd seeds cut mid-payload (16..frame_len).
+    let mut rng = SplitMix64::new(spec.seed ^ 0x7049_7A11_DEAD_BEEF);
+    let cut_bytes = if spec.seed % 2 == 0 {
+        1 + rng.gen_range((FRAME_HEADER_LEN - 1) as u64)
+    } else {
+        let payload_span = trailing_frame_len - FRAME_HEADER_LEN as u64 - 1;
+        FRAME_HEADER_LEN as u64 + 1 + rng.gen_range(payload_span.max(1))
+    };
+
+    let full_bytes = fs::read(&journal_path)?;
+    let torn_len = committed_bytes + cut_bytes;
+    let expected_quarantine_bytes =
+        full_bytes[committed_bytes as usize..torn_len as usize].to_vec();
+
+    // Truncate journal file in place to simulate an interrupted frame write.
+    {
+        let file = OpenOptions::new().write(true).open(&journal_path)?;
+        file.set_len(torn_len)?;
+        file.sync_all()?;
+    }
+
+    // 1. Strict reader must reject the torn tail.
+    let strict_read_rejected = matches!(
+        read_journal_strict(&journal_path),
+        Err(JournalError::TornTailUnrecovered(_))
+    );
+
+    // 2. Quarantine-before-truncate crash recovery.
+    let recovery = recover_journal(&journal_path)?;
+    let quarantine_exact_match = match recovery.quarantine_path.as_deref() {
+        Some(qpath) => fs::read(qpath).is_ok_and(|bytes| bytes == expected_quarantine_bytes),
+        None => false,
+    };
+
+    // 3. Generate and verify SHA-256 manifest over recovered journal.
+    let manifest = SessionManifest::from_journal(&journal_path, &spec.symbol, spec.max_depth)?;
+    manifest.write_to(&manifest_path)?;
+    let manifest_verified = manifest.verify_journal(&journal_path).is_ok();
+
+    // 4. Double-replay the recovered, manifest-verified binary journal.
+    let config = spec.engine_config();
+    let report_a = replay_journal(config.clone(), &journal_path, Some(&manifest_path))?;
+    let report_b = replay_journal(config, &journal_path, Some(&manifest_path))?;
+    let double_replay_identical =
+        report_a == report_b && report_a.trace_sha256 == report_b.trace_sha256;
+
+    let detected =
+        strict_read_rejected && recovery.truncated_bytes == cut_bytes && quarantine_exact_match;
+    let recovered = recovery.valid_frames == committed_frames
+        && recovery.valid_bytes == committed_bytes
+        && manifest_verified
+        && report_a.final_state == "Live"
+        && report_a.stats.events_processed == committed_frames;
+    let zero_leaks = report_a.stats.non_live_quotes_emitted == 0;
+    let passed = detected && recovered && zero_leaks && double_replay_identical;
+
+    let summary = JournalRecoverySummary {
+        committed_frames_before_crash: committed_frames,
+        committed_bytes_before_crash: committed_bytes,
+        truncated_bytes: recovery.truncated_bytes,
+        quarantined_bytes: expected_quarantine_bytes.len() as u64,
+        quarantine_exact_match,
+        strict_read_rejected,
+        tail_reason: recovery.tail_reason.unwrap_or_else(|| "unknown".to_owned()),
+        recovered_frames: recovery.valid_frames,
+        recovered_bytes: recovery.valid_bytes,
+        manifest_verified,
+    };
+
+    Ok(FaultScenarioReport {
+        mode: FaultMode::TornJournal,
+        mode_label: FaultMode::TornJournal.label().to_owned(),
+        description: FaultMode::TornJournal.description().to_owned(),
+        seed: spec.seed,
+        symbol: spec.symbol.as_str().to_owned(),
+        expected_detection: FaultMode::TornJournal.expected_detection().to_owned(),
+        detected,
+        recovered,
+        double_replay_identical,
+        passed,
+        journal_recovery: Some(summary),
+        replay: report_a,
+    })
+}
+
+/// Runs a selected set of fault modes under a deterministic seed and returns an
+/// aggregated [`FaultSuiteReport`].
+pub fn run_fault_suite(
+    symbol: &Symbol,
+    seed: u64,
+    modes: &[FaultMode],
+) -> Result<FaultSuiteReport, FaultError> {
+    let mut scenarios = Vec::with_capacity(modes.len());
+    for &mode in modes {
+        let spec = FaultSpec::new(mode, seed, symbol.clone());
+        scenarios.push(run_fault_scenario(&spec)?);
+    }
+
+    let scenarios_run = scenarios.len();
+    let faults_detected = scenarios.iter().filter(|s| s.detected).count();
+    let faults_recovered = scenarios.iter().filter(|s| s.recovered).count();
+    let total_non_live_leaks = scenarios
+        .iter()
+        .map(|s| s.replay.stats.non_live_quotes_emitted)
+        .sum();
+    let all_deterministic = scenarios.iter().all(|s| s.double_replay_identical);
+    let all_passed = scenarios.iter().all(|s| s.passed);
+
+    Ok(FaultSuiteReport {
+        engine_version: VERSION.to_owned(),
+        seed,
+        symbol: symbol.as_str().to_owned(),
+        scenarios_run,
+        faults_detected,
+        faults_recovered,
+        total_non_live_leaks,
+        all_deterministic,
+        all_passed,
+        scenarios,
+    })
+}
+
+/// Convenience entry point running all six deterministic fault modes.
+pub fn run_all_fault_scenarios(symbol: &Symbol, seed: u64) -> Result<FaultSuiteReport, FaultError> {
+    run_fault_suite(symbol, seed, &FaultMode::ALL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn btc_usd() -> Symbol {
+        Symbol::parse("BTC/USD").expect("valid symbol")
+    }
+
+    #[test]
+    fn fault_mode_parse_supports_kebab_and_snake_case() {
+        for mode in FaultMode::ALL {
+            assert_eq!(FaultMode::parse(mode.slug()).unwrap(), mode);
+            let snake = mode.slug().replace('-', "_");
+            assert_eq!(FaultMode::parse(&snake).unwrap(), mode);
+        }
+        assert!(FaultMode::parse("not-a-fault").is_err());
+    }
+
+    #[test]
+    fn clean_session_replays_live_with_zero_invalidations() {
+        let sym = btc_usd();
+        let events = generate_clean_events(&sym, DEFAULT_FAULT_SEED, Some(10), 8).unwrap();
+        let cfg = EngineConfig::new(sym, Some(10), Duration::from_secs(5));
+        let report = replay_events(cfg, events).unwrap();
+
+        assert_eq!(report.final_state, "Live");
+        assert_eq!(report.stats.invalidations, 0);
+        assert_eq!(report.stats.quotes_emitted, 9); // 1 snapshot + 8 deltas
+        assert_eq!(report.stats.quotes_suppressed, 0);
+        assert_eq!(report.stats.non_live_quotes_emitted, 0);
+    }
+
+    #[test]
+    fn all_six_fault_modes_pass_detect_recover_and_reproduce_deterministically() {
+        let sym = btc_usd();
+        let suite_a = run_all_fault_scenarios(&sym, DEFAULT_FAULT_SEED).unwrap();
+        let suite_b = run_all_fault_scenarios(&sym, DEFAULT_FAULT_SEED).unwrap();
+
+        assert_eq!(suite_a, suite_b);
+        assert_eq!(suite_a.scenarios_run, 6);
+        assert_eq!(suite_a.faults_detected, 6);
+        assert_eq!(suite_a.faults_recovered, 6);
+        assert_eq!(suite_a.total_non_live_leaks, 0);
+        assert!(suite_a.all_deterministic);
+        assert!(suite_a.all_passed);
+
+        // Verify each mode triggered its exact distinct mechanism.
+        let by_mode = |m: FaultMode| {
+            suite_a
+                .scenarios
+                .iter()
+                .find(|s| s.mode == m)
+                .expect("mode present")
+        };
+
+        assert!(
+            by_mode(FaultMode::DroppedDelta)
+                .replay
+                .first_invalidation
+                .as_ref()
+                .unwrap()
+                .cause
+                .starts_with("checksum_mismatch(")
+        );
+        assert!(
+            by_mode(FaultMode::ReorderedDelta)
+                .replay
+                .first_invalidation
+                .as_ref()
+                .unwrap()
+                .cause
+                .starts_with("checksum_mismatch(")
+        );
+        assert!(
+            by_mode(FaultMode::CorruptedChecksum)
+                .replay
+                .first_invalidation
+                .as_ref()
+                .unwrap()
+                .cause
+                .starts_with("checksum_mismatch(")
+        );
+        let crossed = by_mode(FaultMode::CrossedBook);
+        assert!(
+            crossed
+                .replay
+                .first_invalidation
+                .as_ref()
+                .unwrap()
+                .cause
+                .starts_with("crossed_book(")
+        );
+        assert_eq!(crossed.replay.stats.checksum_mismatches, 0);
+        assert_eq!(crossed.replay.stats.crossed_books, 1);
+
+        let stale = by_mode(FaultMode::StaleFeed);
+        assert!(
+            stale
+                .replay
+                .first_invalidation
+                .as_ref()
+                .unwrap()
+                .cause
+                .starts_with("stale_feed(")
+        );
+        assert_eq!(stale.replay.stats.stale_events, 1);
+
+        let torn = by_mode(FaultMode::TornJournal);
+        let jr = torn.journal_recovery.as_ref().unwrap();
+        assert!(jr.strict_read_rejected);
+        assert!(jr.quarantine_exact_match);
+        assert!(jr.manifest_verified);
+        assert_eq!(jr.recovered_frames, jr.committed_frames_before_crash);
+    }
+
+    #[test]
+    fn torn_journal_exercises_both_mid_header_and_mid_payload_cuts() {
+        let sym = btc_usd();
+        let even_report =
+            run_fault_scenario(&FaultSpec::new(FaultMode::TornJournal, 42, sym.clone())).unwrap();
+        let odd_report =
+            run_fault_scenario(&FaultSpec::new(FaultMode::TornJournal, 43, sym)).unwrap();
+
+        assert!(even_report.passed);
+        assert!(odd_report.passed);
+        assert!(
+            even_report
+                .journal_recovery
+                .as_ref()
+                .unwrap()
+                .tail_reason
+                .contains("truncated frame header")
+        );
+        assert!(
+            odd_report
+                .journal_recovery
+                .as_ref()
+                .unwrap()
+                .tail_reason
+                .contains("truncated frame payload")
+        );
+    }
+
+    #[test]
+    fn different_seeds_produce_distinct_valid_traces() {
+        let sym = btc_usd();
+        let a =
+            run_fault_scenario(&FaultSpec::new(FaultMode::CrossedBook, 1, sym.clone())).unwrap();
+        let b = run_fault_scenario(&FaultSpec::new(FaultMode::CrossedBook, 2, sym)).unwrap();
+        assert!(a.passed);
+        assert!(b.passed);
+        assert_ne!(a.replay.trace_sha256, b.replay.trace_sha256);
+    }
+
+    #[test]
+    fn suite_text_report_contains_all_six_modes_and_pass_verdict() {
+        let sym = btc_usd();
+        let suite = run_all_fault_scenarios(&sym, DEFAULT_FAULT_SEED).unwrap();
+        let text = suite.format_text();
+        for mode in FaultMode::ALL {
+            assert!(
+                text.contains(mode.slug()),
+                "missing {} in text report",
+                mode.slug()
+            );
+        }
+        assert!(text.contains("non_live_leaks=0"));
+        assert!(text.contains("verdict=PASS"));
+    }
+}

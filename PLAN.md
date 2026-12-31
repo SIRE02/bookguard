@@ -1,6 +1,6 @@
 # BookGuard roadmap
 
-**Current release — `v0.1.0` (`P00`–`P02`, `B-0001`–`B-0008` complete); next phase is P03 (Fault injection, property tests & offline demo, targeting `v0.2.0`).** Authorised spend is `₹0` with zero trading exposure.
+**Active phase — `P03 · Fault injection, property tests & offline demo` (targeting `v0.2.0`; `v0.1.0` shipped on `main` at `df2db979b557`).** Authorised spend is `₹0` with zero trading exposure.
 
 ## How to read the project
 
@@ -17,7 +17,8 @@ Keep one coordinator thread and store durable project state in the repository so
 | [docs/workflow.md](docs/workflow.md) | Naming rules, job brief template, Git/PR flow, and release/tag policy |
 | [docs/phases/P00-bootstrap.md](docs/phases/P00-bootstrap.md) | P00 bootstrap record and live pre-flight verification evidence (`B-0001`) |
 | [docs/phases/P01-foundation.md](docs/phases/P01-foundation.md) | P01 Rust workspace, exact decimal/book types, and Kraken CRC32 oracle briefs & exit evidence (`B-0002`–`B-0004`) |
-| [docs/phases/P02-state-journal-replay.md](docs/phases/P02-state-journal-replay.md) | P02 health state machine, crash-safe journal, torn-tail recovery, and deterministic replay briefs (`B-0005`–`B-0007`) |
+| [docs/phases/P02-state-journal-replay.md](docs/phases/P02-state-journal-replay.md) | P02 health state machine, crash-safe journal, torn-tail recovery, and deterministic replay briefs & exit evidence (`B-0005`–`B-0007`) |
+| [docs/phases/P03-faults-proptest-demo.md](docs/phases/P03-faults-proptest-demo.md) | P03 deterministic 6-mode fault injector, proptest invariants, and zero-network `bookguard demo` briefs (`B-0009`–`B-0011`) |
 | [docs/decisions/D-0001-architecture-and-oracle.md](docs/decisions/D-0001-architecture-and-oracle.md) | Architecture, external CRC32 oracle, and pure-sync core decision record |
 | [CHANGELOG.md](CHANGELOG.md) | User-visible changes, verified benchmark updates, and compatibility notes by version |
 
@@ -36,10 +37,10 @@ Create documents only when they carry concrete decisions or specifications. Keep
 
 **Explicitly deferred / out of scope** — Order execution, broker APIs, trading strategies, profit/alpha claims, GUI dashboards, ML/LLM signals, `unsafe` Rust, and lock-free micro-optimizations without prior benchmark evidence.
 
-## Reserved jobs for P02
+## Reserved jobs for P03
 
 | Job | Proposed branch | Depends on | Evidence required |
 |---|---|---|---|
-| **B-0005 · Implement health state machine and book guards** | `b-0005-health-state-machine` | `B-0004` | Explicit 5-state machine (`Disconnected → Syncing → Live → Invalidated → Resyncing`), CRC32/crossed/stale/symbol/monotonicity guards, zero emitted quotes while non-`Live` |
-| **B-0006 · Implement CRC-framed fsync journal and torn-tail recovery** | `b-0006-crash-safe-journal` | `B-0005` | Versioned binary CRC-framed append-only journal (`fsync`), torn-tail quarantine vs mid-file corruption distinction, SHA-256 manifest generation & verification |
-| **B-0007 · Implement deterministic offline replay engine and CLI** | `b-0007-deterministic-replay` | `B-0006` | Deterministic replay engine + `trace_sha256`, CLI `replay`/`recover`/`verify-manifest`, double-replay bit-identical proof, Astra 6.3 review, and `v0.1.0` readiness |
+| **B-0009 · Implement deterministic 6-mode fault injector** | `b-0009-deterministic-fault-injector` | `B-0008` (`v0.1.0`) | Pure-sync `fault.rs` with 6 seeded deterministic fault modes, exact failure-mode detection, zero non-live quote leaks, clean recovery, double-replay determinism, workspace at `0.2.0-dev` |
+| **B-0010 · Add proptest randomized invariant suite** | `b-0010-proptest-invariants` | `B-0009` | Offline locked `proptest` suite covering `Decimal`, `OrderBook`, Kraken CRC32 parity, `BookEngine` safety invariants, journal torn-tail recovery, and fault determinism |
+| **B-0011 · Implement zero-network bookguard demo CLI and P03 closure** | `b-0011-offline-demo-cli` | `B-0010` | One-command offline `bookguard demo` CLI (`--mode`, `--seed`, `--symbol`, `--json`), CLI integration tests, Astra 6.3 critical review, and `v0.2.0` release-readiness evidence |

@@ -10,6 +10,7 @@ pub mod book;
 pub mod checksum;
 pub mod decimal;
 pub mod error;
+pub mod fault;
 pub mod journal;
 pub mod replay;
 pub mod state;
@@ -22,6 +23,11 @@ pub use checksum::{
 };
 pub use decimal::Decimal;
 pub use error::BookError;
+pub use fault::{
+    DEFAULT_FAULT_DEPTH, DEFAULT_FAULT_SEED, DEFAULT_FAULT_STALENESS_MS, FaultError, FaultMode,
+    FaultScenarioReport, FaultSpec, FaultSuiteReport, JournalRecoverySummary, build_fault_events,
+    generate_clean_events, run_all_fault_scenarios, run_fault_scenario, run_fault_suite,
+};
 pub use journal::{
     FrameReceipt, JournalError, JournalFrame, JournalRecord, JournalScan, JournalWriter,
     RecoveryReport, SessionManifest, SyncMode, TornTailInfo, TornTailReason, WireLevel,
