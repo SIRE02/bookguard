@@ -77,8 +77,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_version_is_dev_prefixed() {
-        assert_eq!(version(), "0.1.0-dev");
+    fn workspace_version_matches_cargo_pkg_version() {
+        assert_eq!(version(), env!("CARGO_PKG_VERSION"));
+        assert!(!version().is_empty());
     }
 
     #[test]

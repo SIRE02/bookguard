@@ -1,6 +1,6 @@
 # BookGuard roadmap
 
-**Active phase — P02 Complete (`B-0005`–`B-0007` verified; `v0.1.0` release-ready pending owner sign-off); next phase is P03 (Fault injection, property tests & offline demo).** Authorised spend is `₹0` with zero trading exposure.
+**Current release — `v0.1.0` (`P00`–`P02`, `B-0001`–`B-0008` complete); next phase is P03 (Fault injection, property tests & offline demo, targeting `v0.2.0`).** Authorised spend is `₹0` with zero trading exposure.
 
 ## How to read the project
 
