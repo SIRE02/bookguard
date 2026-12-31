@@ -1,6 +1,6 @@
 # BookGuard roadmap
 
-**Active phase — P01 (Offline foundation & exact book core).** `B-0001` (P00 bootstrap, governance, `D-0001`, and `P01` briefs) is approved and committed on `main`. Ready to begin `B-0002` (`b-0002-establish-rust-workspace`). Authorised spend is `₹0` with zero trading exposure.
+**Active phase — P01 Complete (`B-0001`–`B-0004` verified); ready to open P02 (State machine, crash-safe capture & replay).** Authorised spend is `₹0` with zero trading exposure.
 
 ## How to read the project
 

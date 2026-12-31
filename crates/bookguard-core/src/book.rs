@@ -322,11 +322,14 @@ impl OrderBook {
         )
     }
 
-    /// Returns `best_ask - best_bid` when both sides exist and `best_ask >= best_bid`.
+    /// Returns `best_ask - best_bid` when both sides exist, `best_ask >= best_bid`,
+    /// and the difference fits in `u128` at `max(ask.scale, bid.scale)`.
     ///
-    /// Returns `None` if either side is empty or if the book is strictly inverted
-    /// (`best_bid > best_ask`). On a locked book (`best_bid == best_ask`), this
-    /// returns `Some(0)` while [`OrderBook::is_crossed`] returns `true`.
+    /// Returns `None` if either side is empty, if the book is strictly inverted
+    /// (`best_bid > best_ask`), or if rescaling the difference to the wider scale
+    /// overflows `u128` (e.g. ask `u128::MAX` at scale `0` vs bid `1.0` at scale `1`).
+    /// On a locked book (`best_bid == best_ask`), this returns `Some(0)` while
+    /// [`OrderBook::is_crossed`] returns `true`.
     #[must_use]
     pub fn spread(&self) -> Option<Decimal> {
         let bid = self.best_bid()?;
@@ -729,5 +732,19 @@ mod tests {
         assert_eq!(book.ask_depth(), 0);
         assert_eq!(book.best_bid(), None);
         assert_eq!(book.best_ask(), None);
+    }
+
+    #[test]
+    fn spread_returns_none_when_rescaled_difference_overflows_u128() {
+        let mut book = OrderBook::unbounded(Symbol::parse("BTC/USD").unwrap());
+        let max_ask = Price::new(Decimal::from_parts(u128::MAX, 0).unwrap()).unwrap();
+        let bid = Price::parse("1.0").unwrap();
+        let qty = Quantity::parse("1.0").unwrap();
+
+        book.apply_snapshot([Level::new(bid, qty)], [Level::new(max_ask, qty)])
+            .unwrap();
+
+        assert!(!book.is_crossed());
+        assert_eq!(book.spread(), None);
     }
 }

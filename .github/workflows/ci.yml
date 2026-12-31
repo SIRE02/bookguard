@@ -52,6 +52,15 @@ jobs:
         shell: bash
         run: cargo test --workspace --locked --offline
 
+      - name: Verify independent Python CRC32 parity
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 scripts/verify_crc32.py
+          else
+            python scripts/verify_crc32.py
+          fi
+
       - name: Verify CLI version output
         shell: bash
         run: |

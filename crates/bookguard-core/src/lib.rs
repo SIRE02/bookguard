@@ -7,11 +7,16 @@
 //! runtime or network dependencies.
 
 pub mod book;
+pub mod checksum;
 pub mod decimal;
 pub mod error;
 pub mod time;
 
 pub use book::{Level, OrderBook, Price, Quantity, Side, Symbol};
+pub use checksum::{
+    ChecksumMismatch, KRAKEN_CHECKSUM_DEPTH, format_decimal_digits, kraken_checksum_payload,
+    kraken_crc32, verify_kraken_crc32,
+};
 pub use decimal::Decimal;
 pub use error::BookError;
 pub use time::{EventTimestamps, ExchangeTimeNs, ReceiptTimeNs};

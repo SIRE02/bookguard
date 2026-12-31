@@ -1,0 +1,522 @@
+{
+  "description": "Official Kraken WS v2 worked example and deterministic synthetic edge-case vectors for BookGuard CRC32 parity.",
+  "vectors": [
+    {
+      "name": "kraken_official_v2_btc_usd_snapshot",
+      "source": "Kraken official WebSocket v2 Book Checksum guide (docs.kraken.com/exchange/guides/websockets/book-checksum-v2)",
+      "symbol": "BTC/USD",
+      "max_depth": 10,
+      "snapshot": {
+        "bids": [
+          {
+            "price": "45283.5",
+            "qty": "0.10000000"
+          },
+          {
+            "price": "45283.4",
+            "qty": "1.54582015"
+          },
+          {
+            "price": "45282.1",
+            "qty": "0.10000000"
+          },
+          {
+            "price": "45281.0",
+            "qty": "0.10000000"
+          },
+          {
+            "price": "45280.3",
+            "qty": "1.54592586"
+          },
+          {
+            "price": "45279.0",
+            "qty": "0.07990000"
+          },
+          {
+            "price": "45277.6",
+            "qty": "0.03310103"
+          },
+          {
+            "price": "45277.5",
+            "qty": "0.30000000"
+          },
+          {
+            "price": "45277.3",
+            "qty": "1.54602737"
+          },
+          {
+            "price": "45276.6",
+            "qty": "0.15445238"
+          }
+        ],
+        "asks": [
+          {
+            "price": "45285.2",
+            "qty": "0.00100000"
+          },
+          {
+            "price": "45286.4",
+            "qty": "1.54571953"
+          },
+          {
+            "price": "45286.6",
+            "qty": "1.54571109"
+          },
+          {
+            "price": "45289.6",
+            "qty": "1.54560911"
+          },
+          {
+            "price": "45290.2",
+            "qty": "0.15890660"
+          },
+          {
+            "price": "45291.8",
+            "qty": "1.54553491"
+          },
+          {
+            "price": "45294.7",
+            "qty": "0.04454749"
+          },
+          {
+            "price": "45296.1",
+            "qty": "0.35380000"
+          },
+          {
+            "price": "45297.5",
+            "qty": "0.09945542"
+          },
+          {
+            "price": "45299.5",
+            "qty": "0.18772827"
+          }
+        ]
+      },
+      "deltas": [],
+      "expected_payload": "45285210000045286415457195345286615457110945289615456091145290215890660452918154553491452947445474945296135380000452975994554245299518772827452835100000004528341545820154528211000000045281010000000452803154592586452790799000045277633101034527753000000045277315460273745276615445238",
+      "expected_checksum": 3310070434
+    },
+    {
+      "name": "synthetic_trailing_zeros_preserved",
+      "source": "Synthetic edge-case fixture: trailing zeros in both price and qty",
+      "symbol": "BTC/USD",
+      "max_depth": 10,
+      "snapshot": {
+        "bids": [
+          {
+            "price": "95000.10",
+            "qty": "1.25000000"
+          },
+          {
+            "price": "94999.00",
+            "qty": "0.50000000"
+          }
+        ],
+        "asks": [
+          {
+            "price": "95000.20",
+            "qty": "0.10000000"
+          },
+          {
+            "price": "95001.00",
+            "qty": "2.00000000"
+          }
+        ]
+      },
+      "deltas": [],
+      "expected_payload": "95000201000000095001002000000009500010125000000949990050000000",
+      "expected_checksum": 1124247039
+    },
+    {
+      "name": "synthetic_fractional_sub_unit_and_leading_zeros",
+      "source": "Synthetic edge-case fixture: prices and quantities < 1.0 with leading and trailing zeros",
+      "symbol": "DOGE/USD",
+      "max_depth": 10,
+      "snapshot": {
+        "bids": [
+          {
+            "price": "0.00450",
+            "qty": "1000.00"
+          },
+          {
+            "price": "0.00000010",
+            "qty": "0.00050000"
+          }
+        ],
+        "asks": [
+          {
+            "price": "0.00455",
+            "qty": "0.00100000"
+          },
+          {
+            "price": "0.05000",
+            "qty": "0.00000090"
+          }
+        ]
+      },
+      "deltas": [],
+      "expected_payload": "4551000005000904501000001050000",
+      "expected_checksum": 3548844562
+    },
+    {
+      "name": "synthetic_integer_prices_zero_decimal_precision",
+      "source": "Synthetic edge-case fixture: integer prices with zero decimal places (ws_display_price_precision=0)",
+      "symbol": "ETH/USD",
+      "max_depth": 10,
+      "snapshot": {
+        "bids": [
+          {
+            "price": "1371",
+            "qty": "5"
+          },
+          {
+            "price": "1370",
+            "qty": "12.50"
+          }
+        ],
+        "asks": [
+          {
+            "price": "1372",
+            "qty": "3.000"
+          },
+          {
+            "price": "1375",
+            "qty": "1"
+          }
+        ]
+      },
+      "deltas": [],
+      "expected_payload": "13723000137511371513701250",
+      "expected_checksum": 247287623
+    },
+    {
+      "name": "synthetic_fewer_than_10_levels_unsorted_input",
+      "source": "Synthetic edge-case fixture: < 10 levels supplied out of order",
+      "symbol": "SOL/USD",
+      "max_depth": 10,
+      "snapshot": {
+        "bids": [
+          {
+            "price": "150.10",
+            "qty": "4.0"
+          },
+          {
+            "price": "150.30",
+            "qty": "1.5"
+          },
+          {
+            "price": "150.20",
+            "qty": "2.0"
+          }
+        ],
+        "asks": [
+          {
+            "price": "151.00",
+            "qty": "8.0"
+          },
+          {
+            "price": "150.50",
+            "qty": "3.0"
+          }
+        ]
+      },
+      "deltas": [],
+      "expected_payload": "15050301510080150301515020201501040",
+      "expected_checksum": 4096360014
+    },
+    {
+      "name": "synthetic_one_sided_asks_only",
+      "source": "Synthetic edge-case fixture: one-sided book with zero bids",
+      "symbol": "BTC/USD",
+      "max_depth": 10,
+      "snapshot": {
+        "bids": [],
+        "asks": [
+          {
+            "price": "50000.5",
+            "qty": "0.2500"
+          },
+          {
+            "price": "50001.0",
+            "qty": "1.0000"
+          }
+        ]
+      },
+      "deltas": [],
+      "expected_payload": "500005250050001010000",
+      "expected_checksum": 1734811800
+    },
+    {
+      "name": "synthetic_empty_book",
+      "source": "Synthetic edge-case fixture: empty book hashes empty payload to 0",
+      "symbol": "BTC/USD",
+      "max_depth": 10,
+      "snapshot": {
+        "bids": [],
+        "asks": []
+      },
+      "deltas": [],
+      "expected_payload": "",
+      "expected_checksum": 0
+    },
+    {
+      "name": "synthetic_more_than_10_levels_excludes_level_11_plus",
+      "source": "Synthetic edge-case fixture: unbounded book with 12 levels per side; levels 11 and 12 must be excluded from CRC32",
+      "symbol": "BTC/USD",
+      "max_depth": null,
+      "snapshot": {
+        "bids": [
+          {
+            "price": "10000.0",
+            "qty": "1.00"
+          },
+          {
+            "price": "9999.0",
+            "qty": "1.01"
+          },
+          {
+            "price": "9998.0",
+            "qty": "1.02"
+          },
+          {
+            "price": "9997.0",
+            "qty": "1.03"
+          },
+          {
+            "price": "9996.0",
+            "qty": "1.04"
+          },
+          {
+            "price": "9995.0",
+            "qty": "1.05"
+          },
+          {
+            "price": "9994.0",
+            "qty": "1.06"
+          },
+          {
+            "price": "9993.0",
+            "qty": "1.07"
+          },
+          {
+            "price": "9992.0",
+            "qty": "1.08"
+          },
+          {
+            "price": "9991.0",
+            "qty": "1.09"
+          },
+          {
+            "price": "9990.0",
+            "qty": "1.10"
+          },
+          {
+            "price": "9989.0",
+            "qty": "1.11"
+          }
+        ],
+        "asks": [
+          {
+            "price": "10001.0",
+            "qty": "2.00"
+          },
+          {
+            "price": "10002.0",
+            "qty": "2.01"
+          },
+          {
+            "price": "10003.0",
+            "qty": "2.02"
+          },
+          {
+            "price": "10004.0",
+            "qty": "2.03"
+          },
+          {
+            "price": "10005.0",
+            "qty": "2.04"
+          },
+          {
+            "price": "10006.0",
+            "qty": "2.05"
+          },
+          {
+            "price": "10007.0",
+            "qty": "2.06"
+          },
+          {
+            "price": "10008.0",
+            "qty": "2.07"
+          },
+          {
+            "price": "10009.0",
+            "qty": "2.08"
+          },
+          {
+            "price": "10010.0",
+            "qty": "2.09"
+          },
+          {
+            "price": "10011.0",
+            "qty": "2.10"
+          },
+          {
+            "price": "10012.0",
+            "qty": "2.11"
+          }
+        ]
+      },
+      "deltas": [],
+      "expected_payload": "100010200100020201100030202100040203100050204100060205100070206100080207100090208100100209100000100999901019998010299970103999601049995010599940106999301079992010899910109",
+      "expected_checksum": 3459544021
+    },
+    {
+      "name": "synthetic_delta_zero_qty_delete_scale_update_and_truncation",
+      "source": "Synthetic edge-case fixture: snapshot followed by deltas testing qty=0 deletes, missing deletes, scale replacement, and depth=10 truncation",
+      "symbol": "BTC/USD",
+      "max_depth": 10,
+      "snapshot": {
+        "bids": [
+          {
+            "price": "50000.00",
+            "qty": "1.00"
+          },
+          {
+            "price": "49999.00",
+            "qty": "1.01"
+          },
+          {
+            "price": "49998.00",
+            "qty": "1.02"
+          },
+          {
+            "price": "49997.00",
+            "qty": "1.03"
+          },
+          {
+            "price": "49996.00",
+            "qty": "1.04"
+          },
+          {
+            "price": "49995.00",
+            "qty": "1.05"
+          },
+          {
+            "price": "49994.00",
+            "qty": "1.06"
+          },
+          {
+            "price": "49993.00",
+            "qty": "1.07"
+          },
+          {
+            "price": "49992.00",
+            "qty": "1.08"
+          },
+          {
+            "price": "49991.00",
+            "qty": "1.09"
+          }
+        ],
+        "asks": [
+          {
+            "price": "50001.00",
+            "qty": "2.00"
+          },
+          {
+            "price": "50002.00",
+            "qty": "2.01"
+          },
+          {
+            "price": "50003.00",
+            "qty": "2.02"
+          },
+          {
+            "price": "50004.00",
+            "qty": "2.03"
+          },
+          {
+            "price": "50005.00",
+            "qty": "2.04"
+          },
+          {
+            "price": "50006.00",
+            "qty": "2.05"
+          },
+          {
+            "price": "50007.00",
+            "qty": "2.06"
+          },
+          {
+            "price": "50008.00",
+            "qty": "2.07"
+          },
+          {
+            "price": "50009.00",
+            "qty": "2.08"
+          },
+          {
+            "price": "50010.00",
+            "qty": "2.09"
+          }
+        ]
+      },
+      "deltas": [
+        {
+          "bids": [
+            {
+              "price": "50000.0",
+              "qty": "3.5"
+            },
+            {
+              "price": "49999.00",
+              "qty": "0"
+            },
+            {
+              "price": "49000.00",
+              "qty": "0.00"
+            }
+          ],
+          "asks": [
+            {
+              "price": "50001.00",
+              "qty": "0.0"
+            },
+            {
+              "price": "50000.50",
+              "qty": "0.00450"
+            }
+          ],
+          "expected_payload": "50000504505000200201500030020250004002035000500204500060020550007002065000800207500090020850010002095000003549998001024999700103499960010449995001054999400106499930010749992001084999100109",
+          "expected_checksum": 3801459390
+        },
+        {
+          "bids": [
+            {
+              "price": "50000.25",
+              "qty": "0.7500"
+            },
+            {
+              "price": "49990.00",
+              "qty": "9.99"
+            }
+          ],
+          "asks": [
+            {
+              "price": "50001.50",
+              "qty": "1.2500"
+            },
+            {
+              "price": "50020.00",
+              "qty": "8.88"
+            }
+          ],
+          "expected_payload": "500005045050001501250050002002015000300202500040020350005002045000600205500070020650008002075000900208500002575005000003549998001024999700103499960010449995001054999400106499930010749992001084999100109",
+          "expected_checksum": 1212321993
+        }
+      ],
+      "expected_payload": "500005045050001501250050002002015000300202500040020350005002045000600205500070020650008002075000900208500002575005000003549998001024999700103499960010449995001054999400106499930010749992001084999100109",
+      "expected_checksum": 1212321993
+    }
+  ]
+}
