@@ -12,6 +12,7 @@ pub mod decimal;
 pub mod error;
 pub mod fault;
 pub mod journal;
+pub mod kraken;
 pub mod replay;
 pub mod state;
 pub mod time;
@@ -33,6 +34,12 @@ pub use journal::{
     RecoveryReport, SessionManifest, SyncMode, TornTailInfo, TornTailReason, WireLevel,
     frame_crc32, read_journal_strict, recover_journal, scan_journal, scan_journal_bytes,
     sha256_bytes_hex, sha256_file_hex,
+};
+pub use kraken::{
+    KRAKEN_SUPPORTED_DEPTHS, KRAKEN_WS_V2_URL, KrakenBookHeader, KrakenBookMessage,
+    KrakenBookPayload, KrakenWireError, kraken_subscribe_request, kraken_unsubscribe_request,
+    parse_kraken_v2_typed, parse_kraken_v2_typed_into, parse_kraken_v2_value, parse_rfc3339_utc_ns,
+    validate_kraken_depth,
 };
 pub use replay::{
     ReplayError, ReplayQuoteSummary, ReplayReport, ReplayStats, ReplayTransition,

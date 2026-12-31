@@ -1,6 +1,6 @@
 # BookGuard roadmap
 
-**Current release — `v0.2.0` (`P00`–`P03`, `B-0001`–`B-0012` complete); next phase is `P04` (Live Kraken WS v2 adapter & hot-path benchmarks, targeting `v0.3.0`).** Authorised spend is `₹0` with zero trading exposure.
+**Active phase — `P04 · Live Kraken WS v2 adapter & hot-path benchmarks` (targeting `v0.3.0`; `v0.2.0` shipped on `main` at `eba2fbac2380`).** Authorised spend is `₹0` with zero trading exposure.
 
 ## How to read the project
 
@@ -19,6 +19,7 @@ Keep one coordinator thread and store durable project state in the repository so
 | [docs/phases/P01-foundation.md](docs/phases/P01-foundation.md) | P01 Rust workspace, exact decimal/book types, and Kraken CRC32 oracle briefs & exit evidence (`B-0002`–`B-0004`) |
 | [docs/phases/P02-state-journal-replay.md](docs/phases/P02-state-journal-replay.md) | P02 health state machine, crash-safe journal, torn-tail recovery, and deterministic replay briefs & exit evidence (`B-0005`–`B-0007`) |
 | [docs/phases/P03-faults-proptest-demo.md](docs/phases/P03-faults-proptest-demo.md) | P03 deterministic 6-mode fault injector, proptest invariants, and zero-network `bookguard demo` briefs & exit evidence (`B-0009`–`B-0011`) |
+| [docs/phases/P04-live-adapter-benchmarks.md](docs/phases/P04-live-adapter-benchmarks.md) | P04 isolated async Kraken WS v2 adapter, compact book, and A/B hot-path benchmark briefs (`B-0013`–`B-0015`) |
 | [docs/decisions/D-0001-architecture-and-oracle.md](docs/decisions/D-0001-architecture-and-oracle.md) | Architecture, external CRC32 oracle, and pure-sync core decision record |
 | [CHANGELOG.md](CHANGELOG.md) | User-visible changes, verified benchmark updates, and compatibility notes by version |
 
@@ -37,10 +38,10 @@ Create documents only when they carry concrete decisions or specifications. Keep
 
 **Explicitly deferred / out of scope** — Order execution, broker APIs, trading strategies, profit/alpha claims, GUI dashboards, ML/LLM signals, `unsafe` Rust, and lock-free micro-optimizations without prior benchmark evidence.
 
-## Reserved jobs for P03
+## Reserved jobs for P04
 
 | Job | Proposed branch | Depends on | Evidence required |
 |---|---|---|---|
-| **B-0009 · Implement deterministic 6-mode fault injector** | `b-0009-deterministic-fault-injector` | `B-0008` (`v0.1.0`) | Pure-sync `fault.rs` with 6 seeded deterministic fault modes, exact failure-mode detection, zero non-live quote leaks, clean recovery, double-replay determinism, workspace at `0.2.0-dev` |
-| **B-0010 · Add proptest randomized invariant suite** | `b-0010-proptest-invariants` | `B-0009` | Offline locked `proptest` suite covering `Decimal`, `OrderBook`, Kraken CRC32 parity, `BookEngine` safety invariants, journal torn-tail recovery, and fault determinism |
-| **B-0011 · Implement zero-network bookguard demo CLI and P03 closure** | `b-0011-offline-demo-cli` | `B-0010` | One-command offline `bookguard demo` CLI (`--mode`, `--seed`, `--symbol`, `--json`), CLI integration tests, Astra 6.3 critical review, and `v0.2.0` release-readiness evidence |
+| **B-0013 · Implement Kraken WS v2 wire parser and isolated live adapter crate** | `b-0013-kraken-live-adapter` | `B-0012` (`v0.2.0`) | Pure-sync Kraken WS v2 `Value` + `&RawValue` parsers, isolated async `crates/bookguard-live` (`#![forbid(unsafe_code)]`, automatic resync, optional `.bgj` capture), offline loopback WS tests + opt-in `#[ignore]` live smoke test, workspace at `0.3.0-dev` |
+| **B-0014 · Implement compact fixed-depth book and reproducible A/B hot-path benchmarks** | `b-0014-compact-book-benchmarks` | `B-0013` | `CompactOrderBook` proven equivalent to `OrderBook` via unit + `proptest`, interleaved `ABBA` A/B benchmark harness quantifying Baseline vs. Optimized throughput, p50/p95/p99/p99.9 latency, and structural footprint |
+| **B-0015 · Wire bookguard live & bench CLI, run live check & Astra 6.3 review, close P04** | `b-0015-live-bench-cli-closure` | `B-0014` | `bookguard live` & `bookguard bench` CLI + integration tests, opt-in live Kraken CRC32 verification summary, `--release` benchmark report, Astra 6.3 methodology & safety review, and `v0.3.0` readiness |
