@@ -10,6 +10,7 @@ pub mod book;
 pub mod checksum;
 pub mod decimal;
 pub mod error;
+pub mod state;
 pub mod time;
 
 pub use book::{Level, OrderBook, Price, Quantity, Side, Symbol};
@@ -19,6 +20,10 @@ pub use checksum::{
 };
 pub use decimal::Decimal;
 pub use error::BookError;
+pub use state::{
+    BookEngine, EngineConfig, EngineEvent, EngineStats, HealthState, InvalidationReason, Quote,
+    StateTransition, StepOutcome,
+};
 pub use time::{EventTimestamps, ExchangeTimeNs, ReceiptTimeNs};
 
 /// Workspace package version inherited across internal BookGuard crates.

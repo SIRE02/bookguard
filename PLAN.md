@@ -1,6 +1,6 @@
 # BookGuard roadmap
 
-**Active phase — P01 Complete (`B-0001`–`B-0004` verified); ready to open P02 (State machine, crash-safe capture & replay).** Authorised spend is `₹0` with zero trading exposure.
+**Active phase — P02 (State machine, crash-safe capture & replay).** `P01` (`B-0001`–`B-0004`) is verified and landed on `main` (`62c8acf`). Executing `B-0005`–`B-0007` toward `v0.1.0` readiness. Authorised spend is `₹0` with zero trading exposure.
 
 ## How to read the project
 
@@ -16,7 +16,8 @@ Keep one coordinator thread and store durable project state in the repository so
 | [docs/PROJECT-CONTEXT.md](docs/PROJECT-CONTEXT.md) | Durable scope, non-goals, architecture boundary, and resume/learning goals |
 | [docs/workflow.md](docs/workflow.md) | Naming rules, job brief template, Git/PR flow, and release/tag policy |
 | [docs/phases/P00-bootstrap.md](docs/phases/P00-bootstrap.md) | P00 bootstrap record and live pre-flight verification evidence (`B-0001`) |
-| [docs/phases/P01-foundation.md](docs/phases/P01-foundation.md) | P01 Rust workspace, exact decimal/book types, and Kraken CRC32 oracle briefs (`B-0002`–`B-0004`) |
+| [docs/phases/P01-foundation.md](docs/phases/P01-foundation.md) | P01 Rust workspace, exact decimal/book types, and Kraken CRC32 oracle briefs & exit evidence (`B-0002`–`B-0004`) |
+| [docs/phases/P02-state-journal-replay.md](docs/phases/P02-state-journal-replay.md) | P02 health state machine, crash-safe journal, torn-tail recovery, and deterministic replay briefs (`B-0005`–`B-0007`) |
 | [docs/decisions/D-0001-architecture-and-oracle.md](docs/decisions/D-0001-architecture-and-oracle.md) | Architecture, external CRC32 oracle, and pure-sync core decision record |
 | [CHANGELOG.md](CHANGELOG.md) | User-visible changes, verified benchmark updates, and compatibility notes by version |
 
@@ -35,10 +36,10 @@ Create documents only when they carry concrete decisions or specifications. Keep
 
 **Explicitly deferred / out of scope** — Order execution, broker APIs, trading strategies, profit/alpha claims, GUI dashboards, ML/LLM signals, `unsafe` Rust, and lock-free micro-optimizations without prior benchmark evidence.
 
-## Reserved jobs for P01
+## Reserved jobs for P02
 
 | Job | Proposed branch | Depends on | Evidence required |
 |---|---|---|---|
-| **B-0002 · Establish Rust workspace and offline checks** | `b-0002-establish-rust-workspace` | `B-0001` | Local Rust toolchain verified, Cargo workspace at `0.1.0-dev`, `#![forbid(unsafe_code)]`, `rustfmt`/`clippy`/test checks, GitHub Actions CI workflow (Linux + Windows), and automated commit/version hygiene checks |
-| **B-0003 · Implement exact decimal, time and L2 book types** | `b-0003-define-book-types` | `B-0002` | Exact decimal representation preserving Kraken digit precision (no `f64` book state), `ExchangeTimeNs` vs. `ReceiptTimeNs` newtypes, top-N L2 book with snapshot/delta/delete semantics, crossed-book detection, and unit tests |
-| **B-0004 · Implement Kraken v2 CRC32 oracle and Python parity** | `b-0004-kraken-crc32-oracle` | `B-0003` | Exact Kraken WS v2 CRC32 checksum formatter & validator passing Kraken's official worked example, edge-case suite (trailing zeros, <10 levels, >10 levels truncation, deletes), independent Python reference verifier, and Astra critical review if any edge ambiguity arises |
+| **B-0005 · Implement health state machine and book guards** | `b-0005-health-state-machine` | `B-0004` | Explicit 5-state machine (`Disconnected → Syncing → Live → Invalidated → Resyncing`), CRC32/crossed/stale/symbol/monotonicity guards, zero emitted quotes while non-`Live` |
+| **B-0006 · Implement CRC-framed fsync journal and torn-tail recovery** | `b-0006-crash-safe-journal` | `B-0005` | Versioned binary CRC-framed append-only journal (`fsync`), torn-tail quarantine vs mid-file corruption distinction, SHA-256 manifest generation & verification |
+| **B-0007 · Implement deterministic offline replay engine and CLI** | `b-0007-deterministic-replay` | `B-0006` | Deterministic replay engine + `trace_sha256`, CLI `replay`/`recover`/`verify-manifest`, double-replay bit-identical proof, Astra 6.3 review, and `v0.1.0` readiness |
