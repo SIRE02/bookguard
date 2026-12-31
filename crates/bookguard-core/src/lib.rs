@@ -6,6 +6,16 @@
 //! journaling, replay, and fault injection live in this crate with zero async
 //! runtime or network dependencies.
 
+pub mod book;
+pub mod decimal;
+pub mod error;
+pub mod time;
+
+pub use book::{Level, OrderBook, Price, Quantity, Side, Symbol};
+pub use decimal::Decimal;
+pub use error::BookError;
+pub use time::{EventTimestamps, ExchangeTimeNs, ReceiptTimeNs};
+
 /// Workspace package version inherited across internal BookGuard crates.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
