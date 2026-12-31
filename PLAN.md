@@ -1,6 +1,6 @@
 # BookGuard roadmap
 
-**Active phase — `P04` Complete (`B-0013`–`B-0015` verified, `v0.3.0` release-ready; `v0.2.0` shipped on `main` at `eba2fbac2380`); `P05` remains deferred pending explicit owner approval.** Authorised spend is `₹0` with zero trading exposure.
+**Current release — `v0.3.0` (`P00`–`P04`, `B-0001`–`B-0016` complete); `P05` remains deferred pending explicit owner approval.** Authorised spend is `₹0` with zero trading exposure.
 
 ## How to read the project
 
