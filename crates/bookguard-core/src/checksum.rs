@@ -124,7 +124,7 @@ fn push_digits(out: &mut String, buf: &mut [u8; 39], value: Decimal) {
 }
 
 #[inline]
-fn hash_digits(hasher: &mut Hasher, buf: &mut [u8; 39], value: Decimal) {
+pub(crate) fn hash_digits(hasher: &mut Hasher, buf: &mut [u8; 39], value: Decimal) {
     let bytes = encode_decimal_digits(value, buf);
     if !bytes.is_empty() {
         hasher.update(bytes);

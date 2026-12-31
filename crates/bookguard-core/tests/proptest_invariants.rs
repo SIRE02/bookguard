@@ -13,11 +13,12 @@ use std::time::Duration;
 use bookguard_core::decimal::MAX_SCALE;
 use bookguard_core::journal::FRAME_HEADER_LEN;
 use bookguard_core::{
-    BookEngine, Decimal, EngineConfig, EngineEvent, EventTimestamps, ExchangeTimeNs, FaultMode,
-    FaultSpec, HealthState, InvalidationReason, JournalError, JournalRecord, JournalWriter, Level,
-    OrderBook, Price, Quantity, ReceiptTimeNs, SessionManifest, Symbol, SyncMode,
-    kraken_checksum_payload, kraken_crc32, read_journal_strict, recover_journal, replay_events,
-    run_fault_scenario, scan_journal_bytes,
+    BookEngine, CompactOrderBook, Decimal, EngineConfig, EngineEvent, EventTimestamps,
+    ExchangeTimeNs, FaultMode, FaultSpec, HealthState, InvalidationReason, JournalError,
+    JournalRecord, JournalWriter, Level, OrderBook, Price, Quantity, ReceiptTimeNs,
+    SessionManifest, Symbol, SyncMode, generate_kraken_wire_corpus, kraken_checksum_payload,
+    kraken_crc32, parse_kraken_v2_typed, parse_kraken_v2_value, read_journal_strict,
+    recover_journal, replay_events, run_fault_scenario, scan_journal_bytes,
 };
 use proptest::prelude::*;
 
@@ -529,6 +530,55 @@ proptest! {
         for (db, da) in deltas {
             book.apply_delta(db, da);
             assert_book_invariants(&book)?;
+        }
+    }
+
+    #[test]
+    fn compact_order_book_is_strictly_equivalent_to_btree_order_book(
+        max_depth in prop_oneof![Just(None), (1usize..=12usize).prop_map(Some)],
+        snap_bids in arb_unique_snapshot_side(16),
+        snap_asks in arb_unique_snapshot_side(16),
+        deltas in prop::collection::vec(
+            (
+                prop::collection::vec(arb_delta_level(), 0..=6),
+                prop::collection::vec(arb_delta_level(), 0..=6),
+            ),
+            0..=10,
+        ),
+    ) {
+        let sym = Symbol::parse("BTC/USD").unwrap();
+        let mut baseline = OrderBook::new(sym.clone(), max_depth).unwrap();
+        let mut compact = CompactOrderBook::new(sym, max_depth).unwrap();
+
+        baseline.apply_snapshot(snap_bids.iter().copied(), snap_asks.iter().copied()).unwrap();
+        compact.apply_snapshot(snap_bids, snap_asks).unwrap();
+
+        prop_assert!(compact.matches_order_book(&baseline));
+        prop_assert_eq!(compact.kraken_crc32(), kraken_crc32(&baseline));
+        prop_assert_eq!(compact.spread(), baseline.spread());
+        prop_assert_eq!(compact.is_crossed(), baseline.is_crossed());
+
+        for (db, da) in deltas {
+            baseline.apply_delta(db.iter().copied(), da.iter().copied());
+            compact.apply_delta(db, da);
+            prop_assert!(compact.matches_order_book(&baseline));
+            prop_assert_eq!(compact.kraken_crc32(), kraken_crc32(&baseline));
+            prop_assert_eq!(compact.spread(), baseline.spread());
+            prop_assert_eq!(compact.is_crossed(), baseline.is_crossed());
+        }
+    }
+
+    #[test]
+    fn kraken_value_and_typed_parsers_are_strictly_equivalent_across_generated_wire_corpora(
+        seed in any::<u64>(),
+        depth in prop_oneof![Just(1usize), Just(5usize), Just(10usize), Just(25usize)],
+    ) {
+        let sym = Symbol::parse("BTC/USD").unwrap();
+        let frames = generate_kraken_wire_corpus(&sym, depth, 12, seed).unwrap();
+        for raw in &frames {
+            let a = parse_kraken_v2_value(raw).unwrap();
+            let b = parse_kraken_v2_typed(raw).unwrap();
+            prop_assert_eq!(a, b);
         }
     }
 

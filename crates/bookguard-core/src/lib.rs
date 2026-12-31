@@ -6,10 +6,12 @@
 //! journaling, replay, and fault injection live in this crate with zero async
 //! runtime or network dependencies.
 
+pub mod bench_harness;
 pub mod book;
 pub mod checksum;
 pub mod decimal;
 pub mod error;
+pub mod fast_book;
 pub mod fault;
 pub mod journal;
 pub mod kraken;
@@ -17,6 +19,11 @@ pub mod replay;
 pub mod state;
 pub mod time;
 
+pub use bench_harness::{
+    BenchConfig, BenchError, BenchReport, DEFAULT_BENCH_MESSAGES, DEFAULT_BENCH_ROUNDS,
+    DEFAULT_BENCH_SEED, DEFAULT_BENCH_WARMUP, PathMetrics, StructuralMemoryMetrics,
+    generate_kraken_wire_corpus, run_hot_path_benchmark,
+};
 pub use book::{Level, OrderBook, Price, Quantity, Side, Symbol};
 pub use checksum::{
     ChecksumMismatch, KRAKEN_CHECKSUM_DEPTH, format_decimal_digits, kraken_checksum_payload,
@@ -24,6 +31,7 @@ pub use checksum::{
 };
 pub use decimal::Decimal;
 pub use error::BookError;
+pub use fast_book::CompactOrderBook;
 pub use fault::{
     DEFAULT_FAULT_DEPTH, DEFAULT_FAULT_SEED, DEFAULT_FAULT_STALENESS_MS, FaultError, FaultMode,
     FaultScenarioReport, FaultSpec, FaultSuiteReport, JournalRecoverySummary, build_fault_events,

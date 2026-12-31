@@ -14,5 +14,9 @@ sha2.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 
+[[bench]]
+name = "hot_path"
+harness = false
+
 [lints]
 workspace = true
