@@ -1052,6 +1052,10 @@ pub struct SessionManifest {
     pub engine_version: String,
     pub symbol: String,
     pub max_depth: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_staleness_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_staleness_ns: Option<u64>,
     pub journal_file: String,
     pub journal_bytes: u64,
     pub frame_count: u64,
@@ -1091,6 +1095,8 @@ impl SessionManifest {
             engine_version: VERSION.to_owned(),
             symbol: symbol.as_str().to_owned(),
             max_depth,
+            max_staleness_ms: None,
+            max_staleness_ns: None,
             journal_file,
             journal_bytes,
             frame_count: scan.frames.len() as u64,
@@ -1098,6 +1104,47 @@ impl SessionManifest {
             last_seq,
             journal_sha256,
         })
+    }
+
+    /// Attaches the capture session's staleness threshold (ms) so offline replay
+    /// inherits the exact live threshold by default.
+    #[must_use]
+    pub const fn with_max_staleness_ms(mut self, max_staleness_ms: u64) -> Self {
+        self.max_staleness_ms = Some(max_staleness_ms);
+        self.max_staleness_ns = max_staleness_ms.checked_mul(1_000_000);
+        self
+    }
+
+    /// Attaches the capture session's exact staleness threshold with nanosecond precision.
+    #[must_use]
+    pub fn with_max_staleness(mut self, max_staleness: std::time::Duration) -> Self {
+        self.max_staleness_ms = u64::try_from(max_staleness.as_millis()).ok();
+        self.max_staleness_ns = u64::try_from(max_staleness.as_nanos()).ok();
+        self
+    }
+
+    /// Returns the persisted staleness threshold at full available precision.
+    #[must_use]
+    pub fn max_staleness(&self) -> Option<std::time::Duration> {
+        if let Some(ns) = self.max_staleness_ns {
+            Some(std::time::Duration::from_nanos(ns))
+        } else {
+            self.max_staleness_ms.map(std::time::Duration::from_millis)
+        }
+    }
+
+    /// Writes this manifest to a brand-new file (refusing to overwrite any existing file)
+    /// and invokes `sync_all()` + parent dir sync.
+    pub fn write_to_new(&self, path: impl AsRef<Path>) -> Result<(), JournalError> {
+        let path = path.as_ref();
+        let json = serde_json::to_string_pretty(self)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        file.sync_all()?;
+        sync_parent_dir(path)?;
+        Ok(())
     }
 
     /// Writes this manifest as formatted JSON and invokes `sync_all()` + parent dir sync.

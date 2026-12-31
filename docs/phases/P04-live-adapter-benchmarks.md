@@ -30,3 +30,31 @@ Does live ingestion continuously verify real Kraken CRC32 checksums, and do offl
   - `bookguard bench` runs 100% offline with `--messages`, `--warmup`, `--rounds`, `--seed`, `--json`, `--help`.
   - `bookguard live` is strictly opt-in, read-only, unauthenticated (`--symbol`, `--depth`, `--stale-ms`, `--max-messages`, `--duration-secs`, `--capture-journal`, `--manifest`, `--url`, `--json`, `--help`), never stores credentials or places orders.
   - Mandatory narrow read-only `codex` / `gpt-6.3-astra` (`reasoningEffort=high`) audit of Kraken wire parsing parity, `CompactOrderBook` equivalence, benchmark methodology fairness, and live adapter safety invariants before closing `P04`.
+
+## P04 Outcome (`B-0013`–`B-0015` — Verified, `v0.3.0` Release-Ready)
+
+- **Kraken WS v2 Wire Parser & Isolated Async Live Adapter (`B-0013`):**
+  - Pure-sync `crates/bookguard-core/src/kraken.rs` implements strict RFC3339 UTC timestamp parsing, `req_id`-tagged subscribe/unsubscribe builders, and two contract-identical parsers (`parse_kraken_v2_value` via `serde_json::Value` + `arbitrary_precision`, and `parse_kraken_v2_typed` / `parse_kraken_v2_typed_into` via streaming borrowed `&RawValue` visitors with `Cow<'de, str>` keys and escaped-string fallback), preserving exact trailing zeros on Kraken WS v2 JSON numbers.
+  - Isolated async crate `crates/bookguard-live` (`#![forbid(unsafe_code)]`, read-only unauthenticated public feed only) wraps `tokio` + `tokio-tungstenite` (`native-tls`), enforces an explicit 4-phase `SubscriptionPhase` machine (`AwaitingInitialSubAck` → `Subscribed` → `AwaitingUnsubAck` → `AwaitingResubAck`) with strict `req_id` correlation, fails closed on malformed wire frames (recording `RequestResync` prior to retry-budget checks), discards stale queued snapshots during recovery, enforces checked deadlines inside `tokio::select!`, rejects aliased/existing manifest paths (`create_new`), and persists exact nanosecond + millisecond staleness in `SessionManifest`.
+  - Covered by 6 offline local-loopback WebSocket integration tests in `crates/bookguard-live/tests/loopback_live.rs` plus an opt-in `#[ignore]` live smoke test.
+- **Compact Fixed-Depth Book & Fair Interleaved A/B Benchmarks (`B-0014`):**
+  - Pure-safe `CompactOrderBook` in `crates/bookguard-core/src/fast_book.rs` maintains pre-allocated contiguous sorted level slices with input-order snapshot validation, atomic replacement, scale-refresh upserts, zero-quantity deletions, post-batch truncation, and streaming Kraken CRC32 — proven 100% equivalent to `OrderBook` across unit and `proptest` suites.
+  - Fair interleaved A/B benchmark engine (`crates/bookguard-core/src/bench_harness.rs` & `benches/hot_path.rs`) populates the full configured depth (`1..=10,000`), runs untimed per-frame differential parity verification applying each parser's own payload to its respective book (exact mantissas, scales, spread, levels, and CRC32), alternates `AB`/`BA` batch rounds after identical warmup, pools balanced paired `AB+BA` per-message latency samples, and reports exact even medians, nearest-rank ceiling quantiles, `Option<f64>` speedups, undersampling flags, and actual post-corpus allocated buffer bytes.
+- **CLI Integration, Live Public Verification & `--release` Benchmark Evidence (`B-0015`):**
+  - Added `bookguard bench` (100% offline) and `bookguard live` (opt-in read-only public feed) in `crates/bookguard-cli/src/main.rs`, plus `SessionManifest::max_staleness()` inheritance in `bookguard replay --manifest` and integration tests in `crates/bookguard-cli/tests/cli_bench_and_live.rs`.
+  - **Opt-in live Kraken WS v2 public verification (`wss://ws.kraken.com/v2`, `BTC/USD`, depth `10`, zero raw capture committed):** `1` snapshot + `24` incremental deltas (`25/25` real Kraken CRC32 checksums verified, `0` parse errors, `0` invalidations, `non_live_leaks=0`, `Final state: Live`).
+  - **Reproducible offline `--release` benchmark (`bookguard bench --messages 20000 --warmup 2000 --rounds 5`, `BTC/USD`, depth `10`, `40,000` pooled AB+BA samples/path, `Full-frame parity: VERIFIED`, digest `a8dc9af42119c22f`):**
+
+| Metric | Baseline (`Value` + `BTreeMap`) | Optimized (Streaming `&RawValue` + `CompactOrderBook`) | Speedup |
+|---|---:|---:|---:|
+| Throughput (batch median) | `98,516 msgs/s` | `104,773 msgs/s` | `1.06x` |
+| Batch mean / msg | `10,150.6 ns` | `9,544.4 ns` | `1.06x` |
+| Per-msg latency p50* | `10,400 ns` | `10,000 ns` | `1.04x` |
+| Per-msg latency p95* | `11,600 ns` | `10,500 ns` | — |
+| Per-msg latency p99* | `14,500 ns` | `10,700 ns` | `1.36x` |
+| Per-msg latency p99.9* | `22,700 ns` | `17,000 ns` | — |
+| Populated contiguous book buffer | `BTreeMap` nodes (struct `88B`) | `1,792B` contiguous (struct `88B`, `Level=64B`) | Eliminates `Value` AST, temp `Vec`s, per-price/qty `String`s, `BTreeMap` nodes |
+
+  *\*Per-message quantiles use nearest-rank ceiling over 40,000 pooled AB+BA samples/path and include `Instant::now()` overhead.*
+- **Independent Critical Review (`codex` / `gpt-6.3-astra`, `reasoningEffort=high`):** Initial review and intermediate re-check identified live fail-closed parse recovery, strict `req_id` ack correlation + `select!` ack deadline enforcement, aliased/existing manifest capture-overwrite prevention, escaped-key & status-array parser parity, independent per-parser full-frame parity verification, balanced AB+BA latency passes, full-depth benchmark workload, input-order snapshot error precedence, exact statistics conventions, and nanosecond staleness persistence. All findings were fixed with regression tests and independently confirmed **PASS** on final review.
+- **Exit Decision:** Met. Live ingestion continuously verifies real Kraken WS v2 CRC32 checksums with zero non-`Live` leaks, and offline benchmarks fairly quantify Baseline vs. Optimized throughput, tail latency (notably `1.36x` p99 reduction from removing `Value` AST and `BTreeMap` node allocations), and structural footprint. Ready for owner sign-off on `v0.3.0` tag.

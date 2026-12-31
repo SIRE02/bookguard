@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use crc32fast::Hasher as Crc32Hasher;
 
@@ -136,53 +137,52 @@ impl CompactOrderBook {
 
     /// Atomically validates and replaces the entire book from a snapshot.
     ///
-    /// Rejects zero-quantity levels and duplicate same-side prices without
-    /// mutating the existing book state.
+    /// Rejects zero-quantity levels and duplicate same-side prices in input order
+    /// (matching [`crate::book::OrderBook::apply_snapshot`] error precedence)
+    /// without mutating the existing book state.
     pub fn apply_snapshot(
         &mut self,
         bids: impl IntoIterator<Item = Level>,
         asks: impl IntoIterator<Item = Level>,
     ) -> Result<(), BookError> {
         let mut next_bids: Vec<Level> = Vec::with_capacity(self.bids.capacity());
+        let mut seen_bids: HashSet<Price> = HashSet::with_capacity(self.bids.capacity());
         for level in bids {
             if level.qty.is_zero() {
                 return Err(BookError::ZeroQuantityInSnapshot {
                     price: level.price.to_string(),
                 });
             }
+            if !seen_bids.insert(level.price) {
+                return Err(BookError::DuplicateLevelInSnapshot {
+                    side: Side::Bid,
+                    price: level.price.to_string(),
+                });
+            }
             next_bids.push(level);
         }
         next_bids.sort_by_key(|l| std::cmp::Reverse(l.price));
-        for pair in next_bids.windows(2) {
-            if pair[0].price == pair[1].price {
-                return Err(BookError::DuplicateLevelInSnapshot {
-                    side: Side::Bid,
-                    price: pair[1].price.to_string(),
-                });
-            }
-        }
         if let Some(limit) = self.max_depth {
             next_bids.truncate(limit);
         }
 
         let mut next_asks: Vec<Level> = Vec::with_capacity(self.asks.capacity());
+        let mut seen_asks: HashSet<Price> = HashSet::with_capacity(self.asks.capacity());
         for level in asks {
             if level.qty.is_zero() {
                 return Err(BookError::ZeroQuantityInSnapshot {
                     price: level.price.to_string(),
                 });
             }
+            if !seen_asks.insert(level.price) {
+                return Err(BookError::DuplicateLevelInSnapshot {
+                    side: Side::Ask,
+                    price: level.price.to_string(),
+                });
+            }
             next_asks.push(level);
         }
         next_asks.sort_by_key(|l| l.price);
-        for pair in next_asks.windows(2) {
-            if pair[0].price == pair[1].price {
-                return Err(BookError::DuplicateLevelInSnapshot {
-                    side: Side::Ask,
-                    price: pair[1].price.to_string(),
-                });
-            }
-        }
         if let Some(limit) = self.max_depth {
             next_asks.truncate(limit);
         }
@@ -287,6 +287,12 @@ impl CompactOrderBook {
         bids_match && asks_match && self.is_crossed() == other.is_crossed()
     }
 
+    /// Total heap bytes currently allocated by this book's contiguous bid and ask vectors.
+    #[must_use]
+    pub fn allocated_level_bytes(&self) -> usize {
+        (self.bids.capacity() + self.asks.capacity()) * std::mem::size_of::<Level>()
+    }
+
     /// Looks up a bid level's price (helper for diagnostics/tests).
     #[must_use]
     pub fn contains_bid(&self, price: Price) -> bool {
@@ -388,6 +394,30 @@ mod tests {
                 )
                 .is_err()
         );
+        assert_eq!(compact, before);
+
+        // Input-order error precedence parity with OrderBook: duplicate BEFORE zero-qty
+        // must return DuplicateLevelInSnapshot (not ZeroQuantityInSnapshot).
+        let mut baseline = OrderBook::new(Symbol::parse("BTC/USD").unwrap(), Some(10)).unwrap();
+        let dup_then_zero = [
+            Level::parse("200.0", "1.0").unwrap(),
+            Level::parse("200.00", "2.0").unwrap(),
+            Level::parse("199.0", "0.0").unwrap(),
+        ];
+        let base_err = baseline
+            .apply_snapshot(dup_then_zero.iter().copied(), std::iter::empty())
+            .unwrap_err();
+        let fast_err = compact
+            .apply_snapshot(dup_then_zero.iter().copied(), std::iter::empty())
+            .unwrap_err();
+        assert_eq!(fast_err, base_err);
+        assert!(matches!(
+            fast_err,
+            BookError::DuplicateLevelInSnapshot {
+                side: Side::Bid,
+                ..
+            }
+        ));
         assert_eq!(compact, before);
     }
 }

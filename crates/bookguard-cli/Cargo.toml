@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 bookguard-core = { path = "../bookguard-core" }
+bookguard-live = { path = "../bookguard-live" }
 serde_json.workspace = true
 
 [lints]

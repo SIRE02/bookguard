@@ -45,9 +45,9 @@ pub use journal::{
 };
 pub use kraken::{
     KRAKEN_SUPPORTED_DEPTHS, KRAKEN_WS_V2_URL, KrakenBookHeader, KrakenBookMessage,
-    KrakenBookPayload, KrakenWireError, kraken_subscribe_request, kraken_unsubscribe_request,
-    parse_kraken_v2_typed, parse_kraken_v2_typed_into, parse_kraken_v2_value, parse_rfc3339_utc_ns,
-    validate_kraken_depth,
+    KrakenBookPayload, KrakenWireError, kraken_subscribe_request, kraken_subscribe_request_with_id,
+    kraken_unsubscribe_request, kraken_unsubscribe_request_with_id, parse_kraken_v2_typed,
+    parse_kraken_v2_typed_into, parse_kraken_v2_value, parse_rfc3339_utc_ns, validate_kraken_depth,
 };
 pub use replay::{
     ReplayError, ReplayQuoteSummary, ReplayReport, ReplayStats, ReplayTransition,

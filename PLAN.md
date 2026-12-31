@@ -1,6 +1,6 @@
 # BookGuard roadmap
 
-**Active phase — `P04 · Live Kraken WS v2 adapter & hot-path benchmarks` (targeting `v0.3.0`; `v0.2.0` shipped on `main` at `eba2fbac2380`).** Authorised spend is `₹0` with zero trading exposure.
+**Active phase — `P04` Complete (`B-0013`–`B-0015` verified, `v0.3.0` release-ready; `v0.2.0` shipped on `main` at `eba2fbac2380`); `P05` remains deferred pending explicit owner approval.** Authorised spend is `₹0` with zero trading exposure.
 
 ## How to read the project
 
@@ -19,7 +19,7 @@ Keep one coordinator thread and store durable project state in the repository so
 | [docs/phases/P01-foundation.md](docs/phases/P01-foundation.md) | P01 Rust workspace, exact decimal/book types, and Kraken CRC32 oracle briefs & exit evidence (`B-0002`–`B-0004`) |
 | [docs/phases/P02-state-journal-replay.md](docs/phases/P02-state-journal-replay.md) | P02 health state machine, crash-safe journal, torn-tail recovery, and deterministic replay briefs & exit evidence (`B-0005`–`B-0007`) |
 | [docs/phases/P03-faults-proptest-demo.md](docs/phases/P03-faults-proptest-demo.md) | P03 deterministic 6-mode fault injector, proptest invariants, and zero-network `bookguard demo` briefs & exit evidence (`B-0009`–`B-0011`) |
-| [docs/phases/P04-live-adapter-benchmarks.md](docs/phases/P04-live-adapter-benchmarks.md) | P04 isolated async Kraken WS v2 adapter, compact book, and A/B hot-path benchmark briefs (`B-0013`–`B-0015`) |
+| [docs/phases/P04-live-adapter-benchmarks.md](docs/phases/P04-live-adapter-benchmarks.md) | P04 isolated async Kraken WS v2 adapter, compact book, and A/B hot-path benchmark briefs & exit evidence (`B-0013`–`B-0015`) |
 | [docs/decisions/D-0001-architecture-and-oracle.md](docs/decisions/D-0001-architecture-and-oracle.md) | Architecture, external CRC32 oracle, and pure-sync core decision record |
 | [CHANGELOG.md](CHANGELOG.md) | User-visible changes, verified benchmark updates, and compatibility notes by version |
 
