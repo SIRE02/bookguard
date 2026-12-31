@@ -2,7 +2,7 @@
 
 Deterministic Rust market-data integrity, checksummed L2 order-book, and crash-safe replay engine. Independent offline numerical and checksum parity checks use Python.
 
-**`P03` Complete (`v0.2.0` Release-Ready; `v0.1.0` shipped).** Pure-Rust L2 book core, Kraken WS v2 CRC32 oracle + Python parity (`P01`), explicit 5-state health machine (`Disconnected → Syncing → Live → Invalidated → Resyncing`) with zero-quote-on-invalidated safety, CRC-framed `fsync` capture journal with exclusive locking and torn-tail quarantine, SHA-256 manifests, deterministic offline replay (`P02`), deterministic 6-mode fault injector, randomized `proptest` invariants, and one-command offline `bookguard demo` CLI (`P03`) are verified offline (`B-0001`–`B-0011`). Next phase is `P04` (isolated async Kraken WS v2 live adapter & Baseline vs. Optimized hot-path benchmarks for `v0.3.0`).
+**Released `v0.2.0` (`P03` Complete).** Pure-Rust L2 book core, Kraken WS v2 CRC32 oracle + Python parity (`P01`), explicit 5-state health machine (`Disconnected → Syncing → Live → Invalidated → Resyncing`) with zero-quote-on-invalidated safety, CRC-framed `fsync` capture journal with exclusive locking and torn-tail quarantine, SHA-256 manifests, deterministic offline replay (`P02`), deterministic 6-mode fault injector, randomized `proptest` invariants, and one-command offline `bookguard demo` CLI (`P03`) are verified offline (`B-0001`–`B-0012`). Next phase is `P04` (isolated async Kraken WS v2 live adapter & Baseline vs. Optimized hot-path benchmarks for `v0.3.0`).
 
 ## Quick Start (100% Offline)
 

@@ -6,6 +6,8 @@ The format follows Keep a Changelog, and releases follow Semantic Versioning onc
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 - Deterministic pure-sync 6-mode fault injector (`crates/bookguard-core/src/fault.rs`) covering `dropped-delta`, `reordered-delta`, `corrupted-checksum`, `crossed-book` (with recomputed valid CRC32), `stale-feed`, and `torn-journal` (mid-frame `.bgj` crash truncation + quarantine-before-truncate recovery + manifest & committed-prefix verification), with adaptive staleness cadence, collision-free delta generation, and double-replay `trace_sha256` verification (`B-0009`, `B-0011`).
 - Offline locked `proptest` randomized invariant suite (`crates/bookguard-core/tests/proptest_invariants.rs`) verifying `Decimal` round-trip/ordering/hash/arithmetic, `OrderBook` invariants + locked-book spread + duplicate snapshot atomicity, independent textbook Kraken CRC32 parity, `BookEngine` zero-quote-outside-`Live` + high-water monotonicity, arbitrary journal cut-boundary recovery + `ManifestMismatch` tamper rejection, and multi-configuration fault-injector determinism (`B-0010`, `B-0011`).
 - Zero-network `bookguard demo` CLI subcommand (`--mode`, `--seed`, `--symbol`, `--json`, `--help`) with duplicate-flag rejection, end-to-end integration tests, and Astra 6.3 critical review sign-off (`B-0011`).

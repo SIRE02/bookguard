@@ -1,6 +1,6 @@
 # BookGuard roadmap
 
-**Active phase — `P03` Complete (`B-0009`–`B-0011` verified, `v0.2.0` release-ready); next phase is `P04` (Live Kraken WS v2 adapter & hot-path benchmarks, targeting `v0.3.0`).** Authorised spend is `₹0` with zero trading exposure.
+**Current release — `v0.2.0` (`P00`–`P03`, `B-0001`–`B-0012` complete); next phase is `P04` (Live Kraken WS v2 adapter & hot-path benchmarks, targeting `v0.3.0`).** Authorised spend is `₹0` with zero trading exposure.
 
 ## How to read the project
 

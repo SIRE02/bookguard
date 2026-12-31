@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "bookguard-cli"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "bookguard-core",
  "serde_json",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "bookguard-core"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "proptest",
