@@ -6,7 +6,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use bookguard_core::{
-    BuildInfo, EngineConfig, SessionManifest, Symbol, recover_journal, replay_path,
+    BuildInfo, DEFAULT_FAULT_SEED, EngineConfig, FaultMode, SessionManifest, Symbol,
+    recover_journal, replay_path, run_fault_suite,
 };
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -18,13 +19,40 @@ BookGuard — deterministic market-data integrity & L2 order-book engine
 
 Usage:
   bookguard [OPTIONS]
+  bookguard demo [--mode <all|MODE>] [--seed <U64>] [--symbol <SYM>] [--json]
   bookguard replay <PATH> [--manifest <MANIFEST>] [--symbol <SYM>] [--depth <N>] [--stale-ms <MS>] [--json]
   bookguard recover <JOURNAL> [--json]
   bookguard verify-manifest <MANIFEST> <JOURNAL>
 
+Fault modes (for `demo --mode`):
+  all, dropped-delta, reordered-delta, corrupted-checksum,
+  crossed-book, stale-feed, torn-journal
+
 Options:
   -V, --version   Print version and source revision metadata
   -h, --help      Print this help message";
+
+const DEMO_HELP_TEXT: &str = "\
+BookGuard offline fault-injection demo (zero network required)
+
+Usage:
+  bookguard demo [--mode <all|MODE>] [--seed <U64>] [--symbol <SYM>] [--json]
+
+Fault modes:
+  all                 Run all six fault scenarios (default)
+  dropped-delta       Drop an interior live delta to force CRC32 divergence
+  reordered-delta     Swap two adjacent deltas across monotonic receipt slots
+  corrupted-checksum  Corrupt wire quantity while preserving original CRC32
+  crossed-book        Inject bid > best ask with a recomputed valid CRC32
+  stale-feed          Advance deterministic clock past max_staleness
+  torn-journal        Truncate binary .bgj journal mid-frame and recover
+
+Options:
+  --mode <MODE>       Select a single fault mode or `all`
+  --seed <U64>        Deterministic seed (default: 20260319)
+  --symbol <SYM>      Canonical instrument symbol (default: BTC/USD)
+  --json              Emit structured JSON report
+  -h, --help          Print this help message";
 
 #[must_use]
 fn build_info() -> BuildInfo {
@@ -48,6 +76,7 @@ fn dispatch(args: &[String]) -> Result<String, String> {
             Ok(build_info().format_version_line())
         }
         [flag] if flag == "--help" || flag == "-h" || flag == "help" => Ok(HELP_TEXT.to_owned()),
+        [cmd, rest @ ..] if cmd == "demo" => run_demo(rest),
         [cmd, rest @ ..] if cmd == "replay" => run_replay(rest),
         [cmd, rest @ ..] if cmd == "recover" => run_recover(rest),
         [cmd, rest @ ..] if cmd == "verify-manifest" => run_verify_manifest(rest),
@@ -55,6 +84,86 @@ fn dispatch(args: &[String]) -> Result<String, String> {
             "bookguard: unrecognized arguments: {}\nRun `bookguard --help` for usage.",
             other.join(" ")
         )),
+    }
+}
+
+fn run_demo(args: &[String]) -> Result<String, String> {
+    let mut mode_arg: Option<String> = None;
+    let mut seed_arg: Option<u64> = None;
+    let mut symbol_arg: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(DEMO_HELP_TEXT.to_owned()),
+            "--mode" => {
+                if mode_arg.is_some() {
+                    return Err("bookguard demo: duplicate --mode option".to_owned());
+                }
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "bookguard demo: --mode requires a value".to_owned())?;
+                mode_arg = Some(val.clone());
+            }
+            "--seed" => {
+                if seed_arg.is_some() {
+                    return Err("bookguard demo: duplicate --seed option".to_owned());
+                }
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "bookguard demo: --seed requires a u64 value".to_owned())?;
+                let parsed = val
+                    .parse()
+                    .map_err(|_| format!("bookguard demo: invalid --seed value {val:?}"))?;
+                seed_arg = Some(parsed);
+            }
+            "--symbol" => {
+                if symbol_arg.is_some() {
+                    return Err("bookguard demo: duplicate --symbol option".to_owned());
+                }
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "bookguard demo: --symbol requires a value".to_owned())?;
+                symbol_arg = Some(val.clone());
+            }
+            "--json" => {
+                as_json = true;
+            }
+            other => {
+                return Err(format!("bookguard demo: unrecognized argument {other:?}"));
+            }
+        }
+        i += 1;
+    }
+
+    let seed = seed_arg.unwrap_or(DEFAULT_FAULT_SEED);
+    let symbol_raw = symbol_arg.as_deref().unwrap_or("BTC/USD");
+    let symbol = Symbol::parse(symbol_raw).map_err(|e| format!("bookguard demo: {e}"))?;
+    let modes: Vec<FaultMode> = match mode_arg.as_deref() {
+        None => FaultMode::ALL.to_vec(),
+        Some(raw) if raw.eq_ignore_ascii_case("all") => FaultMode::ALL.to_vec(),
+        Some(raw) => vec![FaultMode::parse(raw).map_err(|e| format!("bookguard demo: {e}"))?],
+    };
+
+    let report =
+        run_fault_suite(&symbol, seed, &modes).map_err(|e| format!("bookguard demo: {e}"))?;
+
+    let rendered = if as_json {
+        serde_json::to_string_pretty(&report).map_err(|e| format!("bookguard demo: {e}"))?
+    } else {
+        report.format_text()
+    };
+
+    if report.all_passed {
+        Ok(rendered)
+    } else {
+        Err(format!(
+            "{rendered}\nbookguard demo: one or more fault scenarios failed verification"
+        ))
     }
 }
 
@@ -261,6 +370,7 @@ mod tests {
 
         let help = dispatch(&["--help".to_owned()]).expect("--help should succeed");
         assert!(help.contains("Usage:"));
+        assert!(help.contains("demo"));
         assert!(help.contains("replay"));
         assert!(help.contains("recover"));
         assert!(help.contains("verify-manifest"));

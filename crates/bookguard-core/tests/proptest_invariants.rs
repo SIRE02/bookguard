@@ -1,18 +1,21 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use bookguard_core::decimal::MAX_SCALE;
+use bookguard_core::journal::FRAME_HEADER_LEN;
 use bookguard_core::{
     BookEngine, Decimal, EngineConfig, EngineEvent, EventTimestamps, ExchangeTimeNs, FaultMode,
-    FaultSpec, HealthState, JournalError, JournalRecord, JournalWriter, KRAKEN_CHECKSUM_DEPTH,
-    Level, OrderBook, Price, Quantity, ReceiptTimeNs, SessionManifest, Symbol, SyncMode,
+    FaultSpec, HealthState, InvalidationReason, JournalError, JournalRecord, JournalWriter, Level,
+    OrderBook, Price, Quantity, ReceiptTimeNs, SessionManifest, Symbol, SyncMode,
     kraken_checksum_payload, kraken_crc32, read_journal_strict, recover_journal, replay_events,
     run_fault_scenario, scan_journal_bytes,
 };
@@ -20,6 +23,7 @@ use proptest::prelude::*;
 
 static PROPTEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Exclusive RAII temporary directory guard using atomic `fs::create_dir` retries.
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -27,10 +31,17 @@ struct TempDirGuard {
 impl TempDirGuard {
     fn new(tag: &str) -> Self {
         let pid = std::process::id();
-        let seq = PROPTEST_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-        let path = std::env::temp_dir().join(format!("bookguard_prop_{tag}_{pid}_{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
+        let base = std::env::temp_dir();
+        for _ in 0..1_024 {
+            let seq = PROPTEST_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let path = base.join(format!("bookguard_prop_{tag}_{pid}_{seq}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create exclusive temp dir: {err}"),
+            }
+        }
+        panic!("failed to allocate unique temp dir after retries");
     }
 }
 
@@ -67,21 +78,42 @@ fn hash_decimal(d: Decimal) -> u64 {
     h.finish()
 }
 
-/// Literal textbook Kraken WS v2 CRC32 payload reference directly from `Display` strings.
+/// Fully independent textbook Kraken WS v2 CRC32 payload reference:
+/// sorts all levels independently and takes top 10 asks (low->high) + top 10 bids (high->low)
+/// without calling `OrderBook::top_asks` / `OrderBook::top_bids` or `KRAKEN_CHECKSUM_DEPTH`.
 fn textbook_kraken_payload(book: &OrderBook) -> String {
     fn strip_field(s: &str) -> String {
         let no_dot: String = s.chars().filter(|&c| c != '.').collect();
         no_dot.trim_start_matches('0').to_owned()
     }
 
+    let mut asks: Vec<Level> = book.asks().copied().collect();
+    asks.sort_by_key(|a| a.price);
+
+    let mut bids: Vec<Level> = book.bids().copied().collect();
+    bids.sort_by_key(|b| std::cmp::Reverse(b.price));
+
     let mut out = String::new();
-    for level in book.top_asks(KRAKEN_CHECKSUM_DEPTH) {
+    for level in asks.into_iter().take(10) {
         out.push_str(&strip_field(&level.price.to_string()));
         out.push_str(&strip_field(&level.qty.to_string()));
     }
-    for level in book.top_bids(KRAKEN_CHECKSUM_DEPTH) {
+    for level in bids.into_iter().take(10) {
         out.push_str(&strip_field(&level.price.to_string()));
         out.push_str(&strip_field(&level.qty.to_string()));
+    }
+    out
+}
+
+/// Deduplicates generated snapshot levels by numerical price (keeping first occurrence)
+/// so valid-snapshot properties never fail spuriously on duplicate same-side prices.
+fn dedup_snapshot_levels(levels: Vec<Level>) -> Vec<Level> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(levels.len());
+    for lvl in levels {
+        if seen.insert(lvl.price) {
+            out.push(lvl);
+        }
     }
     out
 }
@@ -122,6 +154,10 @@ fn arb_delta_qty() -> impl Strategy<Value = Quantity> {
 
 fn arb_snapshot_level() -> impl Strategy<Value = Level> {
     (arb_price(), arb_positive_qty()).prop_map(|(p, q)| Level::new(p, q))
+}
+
+fn arb_unique_snapshot_side(max_len: usize) -> impl Strategy<Value = Vec<Level>> {
+    prop::collection::vec(arb_snapshot_level(), 0..=max_len).prop_map(dedup_snapshot_levels)
 }
 
 fn arb_delta_level() -> impl Strategy<Value = Level> {
@@ -252,7 +288,10 @@ fn materialize_fuzz_events(ops: &[FuzzOp]) -> Vec<EngineEvent> {
                 corrupt_crc,
                 bid_cents,
             } => {
-                current_ns = advance(current_ns, dt_ms);
+                let snap_ns = advance(current_ns, dt_ms);
+                if dt_ms >= 0 {
+                    current_ns = snap_ns;
+                }
                 let ask_cents = if crossed { bid_cents } else { bid_cents + 50 };
                 let bid = Level::new(
                     Price::new(Decimal::from_parts(bid_cents, 2).unwrap()).unwrap(),
@@ -278,8 +317,8 @@ fn materialize_fuzz_events(ops: &[FuzzOp]) -> Vec<EngineEvent> {
                         btc.clone()
                     },
                     timestamps: EventTimestamps::new(
-                        ExchangeTimeNs::new(current_ns.saturating_sub(1_000_000)),
-                        ReceiptTimeNs::new(current_ns),
+                        ExchangeTimeNs::new(snap_ns.saturating_sub(1_000_000)),
+                        ReceiptTimeNs::new(snap_ns),
                     ),
                     bids: vec![bid],
                     asks: vec![ask],
@@ -293,7 +332,10 @@ fn materialize_fuzz_events(ops: &[FuzzOp]) -> Vec<EngineEvent> {
                 corrupt_crc,
                 qty_units,
             } => {
-                current_ns = advance(current_ns, dt_ms);
+                let delta_ns = advance(current_ns, dt_ms);
+                if dt_ms >= 0 {
+                    current_ns = delta_ns;
+                }
                 let bid_price = if crossed {
                     shadow
                         .best_ask()
@@ -331,8 +373,8 @@ fn materialize_fuzz_events(ops: &[FuzzOp]) -> Vec<EngineEvent> {
                         btc.clone()
                     },
                     timestamps: EventTimestamps::new(
-                        ExchangeTimeNs::new(current_ns.saturating_sub(1_000_000)),
-                        ReceiptTimeNs::new(current_ns),
+                        ExchangeTimeNs::new(delta_ns.saturating_sub(1_000_000)),
+                        ReceiptTimeNs::new(delta_ns),
                     ),
                     bids: vec![lvl],
                     asks: Vec::new(),
@@ -343,6 +385,25 @@ fn materialize_fuzz_events(ops: &[FuzzOp]) -> Vec<EngineEvent> {
     }
 
     events
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CutChoice {
+    FirstByte,
+    LastHeaderByte,
+    HeaderBoundary,
+    LastPayloadByte,
+    InteriorPermille(u64),
+}
+
+fn arb_cut_choice() -> impl Strategy<Value = CutChoice> {
+    prop_oneof![
+        1 => Just(CutChoice::FirstByte),
+        1 => Just(CutChoice::LastHeaderByte),
+        1 => Just(CutChoice::HeaderBoundary),
+        1 => Just(CutChoice::LastPayloadByte),
+        4 => (1u64..=999u64).prop_map(CutChoice::InteriorPermille),
+    ]
 }
 
 proptest! {
@@ -396,16 +457,13 @@ proptest! {
         let a = Decimal::from_parts(a_m, a_s).unwrap();
         let b = Decimal::from_parts(b_m, b_s).unwrap();
 
-        let sum_ab = a.checked_add(b);
-        let sum_ba = b.checked_add(a);
-        prop_assert_eq!(sum_ab.is_some(), sum_ba.is_some());
-
-        if let (Some(ab), Some(ba)) = (sum_ab, sum_ba) {
-            prop_assert_eq!(ab, ba);
-            prop_assert_eq!(ab.scale(), a_s.max(b_s));
-            prop_assert_eq!(ab.checked_sub(b), Some(a));
-            prop_assert_eq!(ab.checked_sub(a), Some(b));
-        }
+        // Bounded domain (<= 1e12, scale <= 8 => rescaled <= 1e20 << u128::MAX) must never overflow.
+        let ab = a.checked_add(b).expect("bounded addition must succeed");
+        let ba = b.checked_add(a).expect("bounded addition must succeed");
+        prop_assert_eq!(ab, ba);
+        prop_assert_eq!(ab.scale(), a_s.max(b_s));
+        prop_assert_eq!(ab.checked_sub(b), Some(a));
+        prop_assert_eq!(ab.checked_sub(a), Some(b));
 
         if a < b {
             prop_assert!(a.checked_sub(b).is_none());
@@ -418,8 +476,8 @@ proptest! {
     #[test]
     fn order_book_ordering_depth_zero_deletion_and_spread_invariants(
         max_depth in prop_oneof![Just(None), (1usize..=12usize).prop_map(Some)],
-        snap_bids in prop::collection::vec(arb_snapshot_level(), 0..=16),
-        snap_asks in prop::collection::vec(arb_snapshot_level(), 0..=16),
+        snap_bids in arb_unique_snapshot_side(16),
+        snap_asks in arb_unique_snapshot_side(16),
         deltas in prop::collection::vec(
             (
                 prop::collection::vec(arb_delta_level(), 0..=6),
@@ -455,8 +513,10 @@ proptest! {
             );
             prop_assert_eq!(b.is_crossed(), expected_crossed);
 
+            // Documented spread contract: defined (`Some(ask - bid)`) whenever `best_bid <= best_ask`
+            // (including `Some(0)` on locked books), `None` on inverted books or missing sides.
             match (b.best_bid(), b.best_ask()) {
-                (Some(bb), Some(ba)) if bb.price < ba.price => {
+                (Some(bb), Some(ba)) if bb.price <= ba.price => {
                     let expected_spread = ba.price.as_decimal().checked_sub(bb.price.as_decimal());
                     prop_assert_eq!(b.spread(), expected_spread);
                 }
@@ -473,9 +533,54 @@ proptest! {
     }
 
     #[test]
+    fn order_book_locked_book_and_duplicate_snapshot_atomicity(
+        price_cents in 1u128..=10_000_000u128,
+        extra_scale in 1u8..=4u8,
+    ) {
+        let sym = Symbol::parse("BTC/USD").unwrap();
+        let mut book = OrderBook::new(sym, Some(10)).unwrap();
+
+        // Explicit locked book: equal best bid and ask -> is_crossed() == true and spread() == Some(0).
+        let locked_price = Price::new(Decimal::from_parts(price_cents, 2).unwrap()).unwrap();
+        let qty = Quantity::parse("1.50000000").unwrap();
+        book.apply_snapshot([Level::new(locked_price, qty)], [Level::new(locked_price, qty)])
+            .unwrap();
+        prop_assert!(book.is_crossed());
+        prop_assert_eq!(book.spread(), Some(Decimal::ZERO));
+
+        // Duplicate numerically equal price with different scale (e.g. "100.00" vs "100.0000")
+        // on EITHER side must be rejected atomically without mutating the prior book.
+        // Use distinguishable replacement prices/quantities so any partial overwrite is caught.
+        let before = book.clone();
+        let alt_price_cents = price_cents.saturating_add(77);
+        let alt_price = Price::new(Decimal::from_parts(alt_price_cents, 2).unwrap()).unwrap();
+        let alt_qty = Quantity::parse("9.87654321").unwrap();
+        let dup_dec = Decimal::from_parts(
+            alt_price_cents * pow10_u128(extra_scale),
+            2 + extra_scale,
+        )
+        .unwrap();
+        let dup_price = Price::new(dup_dec).unwrap();
+
+        let bid_dup_err = book.apply_snapshot(
+            [Level::new(alt_price, alt_qty), Level::new(dup_price, alt_qty)],
+            [Level::new(alt_price, alt_qty)],
+        );
+        prop_assert!(bid_dup_err.is_err());
+        prop_assert_eq!(&book, &before);
+
+        let ask_dup_err = book.apply_snapshot(
+            [Level::new(alt_price, alt_qty)],
+            [Level::new(alt_price, alt_qty), Level::new(dup_price, alt_qty)],
+        );
+        prop_assert!(ask_dup_err.is_err());
+        prop_assert_eq!(book, before);
+    }
+
+    #[test]
     fn kraken_crc32_streaming_matches_textbook_reference_and_ignores_depth_beyond_ten(
-        bids in prop::collection::vec(arb_snapshot_level(), 0..=18),
-        asks in prop::collection::vec(arb_snapshot_level(), 0..=18),
+        bids in arb_unique_snapshot_side(18),
+        asks in arb_unique_snapshot_side(18),
     ) {
         let sym = Symbol::parse("BTC/USD").unwrap();
         let mut book = OrderBook::new(sym, None).unwrap();
@@ -487,9 +592,8 @@ proptest! {
         prop_assert_eq!(kraken_crc32(&book), ref_crc);
 
         // Appending a bid strictly worse than the 10th bid (if >= 10 bids exist) must not change CRC32.
-        if book.bid_depth() >= KRAKEN_CHECKSUM_DEPTH {
+        if book.bid_depth() >= 10 {
             let lowest_bid = book.bids().last().unwrap().price.as_decimal();
-            // Build a price strictly smaller than the lowest bid (if possible without underflow).
             if let Some(worse_dec) = lowest_bid.checked_sub(Decimal::parse("0.000001").unwrap())
                 && let Ok(worse_price) = Price::new(worse_dec)
             {
@@ -502,7 +606,7 @@ proptest! {
     }
 
     #[test]
-    fn book_engine_enforces_zero_quotes_outside_live_and_deterministic_replay(
+    fn book_engine_enforces_zero_quotes_outside_live_monotonicity_and_deterministic_replay(
         ops in prop::collection::vec(arb_fuzz_op(), 1..=32),
     ) {
         let events = materialize_fuzz_events(&ops);
@@ -513,7 +617,13 @@ proptest! {
         );
 
         let mut engine = BookEngine::new(cfg.clone()).unwrap();
+        // Independently track the monotonic receipt high-water mark so we verify
+        // backwards Tick and stale-Snapshot rejection directly against the state machine.
+        let mut observed_high_water: Option<ReceiptTimeNs> = None;
+
         for ev in &events {
+            let prior_state = engine.state().clone();
+            let prior_hw = observed_high_water;
             let outcome = engine.process(ev.clone());
 
             // Hard safety invariant: quotes may ONLY be emitted while Live.
@@ -544,6 +654,83 @@ proptest! {
                 prop_assert_eq!(engine.current_quote(), Some(q));
                 prop_assert!(!engine.book().is_crossed());
             }
+
+            // Independent monotonicity checks:
+            match ev {
+                EngineEvent::Tick { now } => {
+                    if prior_state.is_live()
+                        && let Some(hw) = prior_hw
+                        && *now < hw
+                    {
+                        prop_assert!(
+                            matches!(
+                                outcome.state,
+                                HealthState::Invalidated(
+                                    InvalidationReason::NonMonotonicReceiptTime { .. }
+                                )
+                            ),
+                            "backwards Tick while Live must invalidate with NonMonotonicReceiptTime, got {:?}",
+                            outcome.state
+                        );
+                    }
+                    if prior_state.is_live()
+                        && outcome.state.is_live()
+                        && prior_hw.is_none_or(|hw| *now > hw)
+                    {
+                        observed_high_water = Some(*now);
+                    }
+                }
+                EngineEvent::Snapshot { timestamps, .. } => {
+                    if matches!(prior_state, HealthState::Syncing | HealthState::Resyncing)
+                        && let Some(hw) = prior_hw
+                        && timestamps.receipt < hw
+                    {
+                        prop_assert!(
+                            !outcome.state.is_live() && outcome.emitted_quote.is_none(),
+                            "stale Snapshot predating high-water mark restored Live: {:?}",
+                            outcome.state
+                        );
+                    }
+                    if outcome.state.is_live()
+                        && prior_hw.is_none_or(|hw| timestamps.receipt > hw)
+                    {
+                        observed_high_water = Some(timestamps.receipt);
+                    }
+                }
+                EngineEvent::Connect { at } => {
+                    if matches!(prior_state, HealthState::Disconnected) {
+                        observed_high_water = Some(*at);
+                    }
+                }
+                EngineEvent::Disconnect { .. } => {
+                    observed_high_water = None;
+                }
+                EngineEvent::RequestResync { at } => {
+                    if !matches!(prior_state, HealthState::Disconnected)
+                        && prior_hw.is_none_or(|hw| *at > hw)
+                    {
+                        observed_high_water = Some(*at);
+                    }
+                }
+                EngineEvent::Delta { timestamps, .. } => {
+                    if prior_state.is_live()
+                        && let Some(hw) = prior_hw
+                        && timestamps.receipt < hw
+                    {
+                        prop_assert!(
+                            !outcome.state.is_live() && outcome.emitted_quote.is_none(),
+                            "backwards Delta while Live must invalidate without emitting, got {:?}",
+                            outcome.state
+                        );
+                    }
+                    if prior_state.is_live()
+                        && outcome.state.is_live()
+                        && prior_hw.is_none_or(|hw| timestamps.receipt > hw)
+                    {
+                        observed_high_water = Some(timestamps.receipt);
+                    }
+                }
+            }
         }
 
         // Double replay must be bit-identical with zero non-live leaks.
@@ -562,7 +749,7 @@ proptest! {
     fn journal_round_trip_arbitrary_torn_tail_recovery_and_tamper_rejection(
         seed in any::<u64>(),
         delta_count in 1usize..=5usize,
-        cut_permille in 1u64..=999u64,
+        cut_choice in arb_cut_choice(),
     ) {
         let sym = Symbol::parse("BTC/USD").unwrap();
         let all_events = bookguard_core::generate_clean_events(&sym, seed, Some(10), delta_count + 1).unwrap();
@@ -582,8 +769,18 @@ proptest! {
             (committed_bytes, receipt.frame_bytes)
         };
 
-        let cut = ((trailing_frame_len - 1) * cut_permille / 1000).clamp(1, trailing_frame_len - 1);
+        let cut = match cut_choice {
+            CutChoice::FirstByte => 1,
+            CutChoice::LastHeaderByte => (FRAME_HEADER_LEN - 1) as u64,
+            CutChoice::HeaderBoundary => FRAME_HEADER_LEN as u64,
+            CutChoice::LastPayloadByte => trailing_frame_len - 1,
+            CutChoice::InteriorPermille(p) => {
+                ((trailing_frame_len - 1) * p / 1000).clamp(1, trailing_frame_len - 1)
+            }
+        };
+
         let full_bytes = fs::read(&jpath).unwrap();
+        let expected_committed = full_bytes[..committed_bytes as usize].to_vec();
         let expected_quarantine = full_bytes[committed_bytes as usize..(committed_bytes + cut) as usize].to_vec();
 
         {
@@ -603,20 +800,22 @@ proptest! {
             Err(JournalError::TornTailUnrecovered(_))
         ));
 
-        // Quarantine-before-truncate recovery restores exact committed prefix.
+        // Quarantine-before-truncate recovery restores exact committed prefix byte-for-byte.
         let report = recover_journal(&jpath).unwrap();
         prop_assert_eq!(report.valid_frames, committed.len() as u64);
         prop_assert_eq!(report.valid_bytes, committed_bytes);
         prop_assert_eq!(report.truncated_bytes, cut);
         let qbytes = fs::read(report.quarantine_path.as_ref().unwrap()).unwrap();
         prop_assert_eq!(qbytes, expected_quarantine);
+        prop_assert_eq!(fs::read(&jpath).unwrap(), expected_committed);
 
         let recovered_frames = read_journal_strict(&jpath).unwrap();
         let expected_records: Vec<JournalRecord> = committed.iter().map(JournalRecord::from_event).collect();
         let actual_records: Vec<JournalRecord> = recovered_frames.into_iter().map(|f| f.record).collect();
         prop_assert_eq!(actual_records, expected_records);
 
-        // Manifest verification succeeds on clean journal and rejects any single-byte tamper.
+        // Manifest verification succeeds on clean journal and rejects any single-byte tamper
+        // specifically with `JournalError::ManifestMismatch`.
         let manifest = SessionManifest::from_journal(&jpath, &sym, Some(10)).unwrap();
         prop_assert!(manifest.verify_and_read_journal(&jpath).is_ok());
 
@@ -624,17 +823,27 @@ proptest! {
         let tamper_idx = (seed as usize) % tampered.len();
         tampered[tamper_idx] ^= 0x01;
         fs::write(&jpath, &tampered).unwrap();
-        prop_assert!(manifest.verify_journal(&jpath).is_err());
+        let tamper_res = manifest.verify_journal(&jpath);
+        let is_mismatch = matches!(tamper_res, Err(JournalError::ManifestMismatch { .. }));
+        prop_assert!(is_mismatch, "expected ManifestMismatch, got {:?}", tamper_res);
     }
 
     #[test]
-    fn fault_injector_all_six_modes_detect_recover_and_reproduce_for_any_seed(
+    fn fault_injector_all_six_modes_detect_recover_and_reproduce_across_configs(
         seed in any::<u64>(),
         mode_idx in 0usize..FaultMode::ALL.len(),
+        depth in prop_oneof![Just(Some(1)), Just(Some(3)), Just(Some(10)), Just(Some(25)), Just(None)],
+        staleness_ms in prop_oneof![Just(0u64), Just(300u64), Just(5_000u64)],
     ) {
         let mode = FaultMode::ALL[mode_idx];
         let sym = Symbol::parse("BTC/USD").unwrap();
-        let spec = FaultSpec::new(mode, seed, sym);
+        let spec = FaultSpec {
+            mode,
+            seed,
+            symbol: sym,
+            max_depth: depth,
+            max_staleness: Duration::from_millis(staleness_ms),
+        };
 
         let run_a = run_fault_scenario(&spec).unwrap();
         let run_b = run_fault_scenario(&spec).unwrap();
@@ -645,5 +854,40 @@ proptest! {
         prop_assert!(run_a.double_replay_identical);
         prop_assert!(run_a.passed);
         prop_assert_eq!(run_a.replay.stats.non_live_quotes_emitted, 0);
+        prop_assert_eq!(run_a.replay.final_state.as_str(), "Live");
+
+        // Independently verify each mode triggered its exact expected cause and sequence.
+        match mode {
+            FaultMode::DroppedDelta | FaultMode::ReorderedDelta | FaultMode::CorruptedChecksum => {
+                let inv = run_a.replay.first_invalidation.as_ref().unwrap();
+                prop_assert_eq!(inv.seq, 4);
+                prop_assert!(inv.cause.starts_with("checksum_mismatch("));
+                prop_assert_eq!(run_a.replay.stats.invalidations, 1);
+                prop_assert_eq!(run_a.replay.stats.resyncs_completed, 1);
+            }
+            FaultMode::CrossedBook => {
+                let inv = run_a.replay.first_invalidation.as_ref().unwrap();
+                prop_assert_eq!(inv.seq, 4);
+                prop_assert!(inv.cause.starts_with("crossed_book("));
+                prop_assert_eq!(run_a.replay.stats.checksum_mismatches, 0);
+                prop_assert_eq!(run_a.replay.stats.crossed_books, 1);
+                prop_assert_eq!(run_a.replay.stats.resyncs_completed, 1);
+            }
+            FaultMode::StaleFeed => {
+                let inv = run_a.replay.first_invalidation.as_ref().unwrap();
+                prop_assert_eq!(inv.seq, 5);
+                prop_assert!(inv.cause.starts_with("stale_feed("));
+                prop_assert_eq!(run_a.replay.stats.stale_events, 1);
+                prop_assert_eq!(run_a.replay.stats.resyncs_completed, 1);
+            }
+            FaultMode::TornJournal => {
+                let jr = run_a.journal_recovery.as_ref().unwrap();
+                prop_assert!(jr.strict_read_rejected);
+                prop_assert!(jr.quarantine_exact_match);
+                prop_assert!(jr.committed_prefix_exact_match);
+                prop_assert!(jr.manifest_verified);
+                prop_assert_eq!(jr.recovered_frames, jr.committed_frames_before_crash);
+            }
+        }
     }
 }

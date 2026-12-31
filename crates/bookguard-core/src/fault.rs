@@ -16,7 +16,7 @@ use crate::decimal::Decimal;
 use crate::error::BookError;
 use crate::journal::{
     FRAME_HEADER_LEN, JournalError, JournalWriter, SessionManifest, SyncMode, read_journal_strict,
-    recover_journal,
+    recover_journal, sha256_bytes_hex,
 };
 use crate::replay::{ReplayError, ReplayReport, replay_events, replay_journal};
 use crate::state::{EngineConfig, EngineEvent};
@@ -30,6 +30,16 @@ pub const DEFAULT_FAULT_STALENESS_MS: u64 = 5_000;
 
 /// Default bounded L2 depth used by fault scenarios (Kraken top-10 checksum depth).
 pub const DEFAULT_FAULT_DEPTH: usize = 10;
+
+/// Default normal inter-delta cadence (250 ms), scaled down automatically when
+/// `max_staleness` is smaller so ordinary live deltas never trip staleness guards.
+const DEFAULT_STEP_NS: u64 = 250_000_000;
+
+/// Maximum attempts to regenerate a delta quantity if a 1-in-2^32 CRC32 collision occurs.
+const MAX_CRC_COLLISION_RETRIES: u128 = 64;
+
+/// Maximum directory-creation attempts when allocating an exclusive temp directory.
+const MAX_TEMP_DIR_ATTEMPTS: usize = 1_024;
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -161,6 +171,7 @@ impl fmt::Display for FaultMode {
 #[derive(Debug)]
 pub enum FaultError {
     UnknownMode { input: String },
+    InvalidConfiguration { detail: String },
     Book(BookError),
     Journal(JournalError),
     Replay(ReplayError),
@@ -175,6 +186,9 @@ impl fmt::Display for FaultError {
                 f,
                 "unknown fault mode {input:?} (expected one of: dropped-delta, reordered-delta, corrupted-checksum, crossed-book, stale-feed, torn-journal)"
             ),
+            Self::InvalidConfiguration { detail } => {
+                write!(f, "invalid fault scenario configuration: {detail}")
+            }
             Self::Book(err) => write!(f, "fault injector book error: {err}"),
             Self::Journal(err) => write!(f, "fault injector journal error: {err}"),
             Self::Replay(err) => write!(f, "fault injector replay error: {err}"),
@@ -189,7 +203,9 @@ impl fmt::Display for FaultError {
 impl Error for FaultError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::UnknownMode { .. } | Self::InvariantViolation { .. } => None,
+            Self::UnknownMode { .. }
+            | Self::InvalidConfiguration { .. }
+            | Self::InvariantViolation { .. } => None,
             Self::Book(err) => Some(err),
             Self::Journal(err) => Some(err),
             Self::Replay(err) => Some(err),
@@ -260,6 +276,7 @@ pub struct JournalRecoverySummary {
     pub truncated_bytes: u64,
     pub quarantined_bytes: u64,
     pub quarantine_exact_match: bool,
+    pub committed_prefix_exact_match: bool,
     pub strict_read_rejected: bool,
     pub tail_reason: String,
     pub recovered_frames: u64,
@@ -332,10 +349,11 @@ impl FaultSuiteReport {
                     jr.tail_reason
                 ));
                 lines.push(format!(
-                    "  Recovery:    {}/{} committed frames intact ({}B), manifest_verified={}, final_state={}",
+                    "  Recovery:    {}/{} committed frames intact ({}B, prefix_exact={}), manifest_verified={}, final_state={}",
                     jr.recovered_frames,
                     jr.committed_frames_before_crash,
                     jr.recovered_bytes,
+                    jr.committed_prefix_exact_match,
                     jr.manifest_verified,
                     sc.replay.final_state
                 ));
@@ -405,7 +423,10 @@ impl SplitMix64 {
     }
 }
 
-/// RAII temporary workspace directory for [`FaultMode::TornJournal`] execution.
+/// Exclusive RAII temporary workspace directory for [`FaultMode::TornJournal`] execution.
+///
+/// Uses atomic `fs::create_dir` with collision retries so it never attaches to or
+/// removes a preexisting directory.
 struct ScopedTempDir {
     path: PathBuf,
 }
@@ -413,10 +434,22 @@ struct ScopedTempDir {
 impl ScopedTempDir {
     fn new(prefix: &str, seed: u64) -> io::Result<Self> {
         let pid = std::process::id();
-        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{seed:016x}_{seq}"));
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        let base = std::env::temp_dir();
+
+        for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
+            let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("{prefix}_{pid}_{seed:016x}_{seq}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary directory after retries",
+        ))
     }
 
     fn path(&self) -> &Path {
@@ -442,6 +475,8 @@ struct CleanSession {
     final_book: OrderBook,
     /// Last receipt timestamp used in `deltas`.
     last_receipt_ns: u64,
+    /// Inter-event step cadence derived from `max_staleness`.
+    step_ns: u64,
 }
 
 fn price_from_cents(cents: u128) -> Result<Price, BookError> {
@@ -452,26 +487,74 @@ fn qty_from_micros(units_1e8: u128) -> Result<Quantity, BookError> {
     Ok(Quantity::new(Decimal::from_parts(units_1e8, 8)?))
 }
 
+fn checked_add_ns(base: u64, delta: u64, context: &str) -> Result<u64, FaultError> {
+    base.checked_add(delta)
+        .ok_or_else(|| FaultError::InvalidConfiguration {
+            detail: format!("timestamp overflow while computing {context}"),
+        })
+}
+
+/// Derives a safe inter-delta cadence from `max_staleness`:
+/// - At the default 5s staleness, returns 250ms.
+/// - For tighter thresholds (e.g. 300ms), returns `limit_ns / 4` (75ms) so even
+///   a dropped delta's 2-step gap (`150ms`) stays strictly within `max_staleness`.
+/// - For `Duration::ZERO`, returns `0` so equal monotonic timestamps keep ordinary
+///   live deltas valid until the injected fault fires.
+fn cadence_step_ns(max_staleness: Duration) -> u64 {
+    let limit_ns = u64::try_from(max_staleness.as_nanos()).unwrap_or(u64::MAX);
+    (limit_ns / 4).min(DEFAULT_STEP_NS)
+}
+
 fn build_clean_session(
     symbol: &Symbol,
     seed: u64,
     max_depth: Option<usize>,
+    max_staleness: Duration,
     delta_count: usize,
-) -> Result<CleanSession, BookError> {
+    d2_qty_salt: u128,
+) -> Result<CleanSession, FaultError> {
+    if max_depth == Some(0) {
+        return Err(BookError::InvalidDepth { depth: 0 }.into());
+    }
+
     let mut rng = SplitMix64::new(seed ^ 0x51A7_2026_B006_CAFE);
-    let depth = max_depth.unwrap_or(DEFAULT_FAULT_DEPTH).max(10);
+    // Bound synthetic fixture depth to at most 10 levels (Kraken CRC32 window) and
+    // never exceed a smaller configured `max_depth`, preventing both depth-truncation
+    // discards and huge-depth price underflow.
+    let fixture_depth = max_depth
+        .unwrap_or(DEFAULT_FAULT_DEPTH)
+        .min(DEFAULT_FAULT_DEPTH);
+    let active_levels = fixture_depth.min(5);
+    let step_ns = cadence_step_ns(max_staleness);
+    let transit_ns = if step_ns == 0 {
+        0
+    } else {
+        1_000_000u64.min(step_ns / 2)
+    };
 
     // Base best bid in [90_000.00, 99_000.00] cents, best ask = best_bid + 0.20..=0.50.
     let base_bid_cents: u128 = 9_000_000 + u128::from(rng.gen_range(900_000));
     let spread_cents: u128 = 20 + u128::from(rng.gen_range(31));
     let base_ask_cents: u128 = base_bid_cents + spread_cents;
 
-    let mut initial_bids = Vec::with_capacity(depth);
-    let mut initial_asks = Vec::with_capacity(depth);
-    for i in 0..depth {
+    let mut initial_bids = Vec::with_capacity(fixture_depth);
+    let mut initial_asks = Vec::with_capacity(fixture_depth);
+    for i in 0..fixture_depth {
         let offset = (i as u128) * 50; // $0.50 tick spacing
-        let bid_price = price_from_cents(base_bid_cents - offset)?;
-        let ask_price = price_from_cents(base_ask_cents + offset)?;
+        let bid_cents =
+            base_bid_cents
+                .checked_sub(offset)
+                .ok_or_else(|| FaultError::InvalidConfiguration {
+                    detail: "synthetic bid ladder underflowed minimum price".to_owned(),
+                })?;
+        let ask_cents =
+            base_ask_cents
+                .checked_add(offset)
+                .ok_or_else(|| FaultError::InvalidConfiguration {
+                    detail: "synthetic ask ladder overflowed price".to_owned(),
+                })?;
+        let bid_price = price_from_cents(bid_cents)?;
+        let ask_price = price_from_cents(ask_cents)?;
         let bid_qty = qty_from_micros(50_000_000 + u128::from(rng.gen_range(400_000_000)))?;
         let ask_qty = qty_from_micros(50_000_000 + u128::from(rng.gen_range(400_000_000)))?;
         initial_bids.push(Level::new(bid_price, bid_qty));
@@ -484,7 +567,7 @@ fn build_clean_session(
 
     let connect_ns: u64 = 1_000_000_000;
     let snap_exch_ns: u64 = 1_000_000_000;
-    let snap_rcpt_ns: u64 = 1_001_000_000;
+    let snap_rcpt_ns: u64 = checked_add_ns(snap_exch_ns, transit_ns, "snapshot receipt")?;
 
     let connect = EngineEvent::Connect {
         at: ReceiptTimeNs::new(connect_ns),
@@ -504,16 +587,22 @@ fn build_clean_session(
     let mut book_before_delta = Vec::with_capacity(delta_count);
     let mut last_receipt_ns = snap_rcpt_ns;
 
-    // Alternating sides (even index -> bid, odd index -> ask) inside the top-5 levels
-    // with strictly distinct new quantities guarantees every delta mutates Kraken's
-    // top-10 CRC32 input and adjacent deltas modify disjoint book sides.
+    // Alternating sides (even index -> bid, odd index -> ask) inside the top
+    // `min(effective_depth, 5)` visible levels with strictly distinct new quantities
+    // guarantees every delta mutates Kraken's top-10 CRC32 input (even at depth 1)
+    // and adjacent deltas modify disjoint book sides.
     for idx in 0..delta_count {
         book_before_delta.push(book.clone());
-        let exch_ns = snap_exch_ns + ((idx as u64 + 1) * 250_000_000);
-        let rcpt_ns = exch_ns + 1_000_000;
+        let step_offset = (idx as u64 + 1).checked_mul(step_ns).ok_or_else(|| {
+            FaultError::InvalidConfiguration {
+                detail: "delta schedule overflow".to_owned(),
+            }
+        })?;
+        let exch_ns = checked_add_ns(snap_exch_ns, step_offset, "delta exchange time")?;
+        let rcpt_ns = checked_add_ns(exch_ns, transit_ns, "delta receipt time")?;
         last_receipt_ns = rcpt_ns;
 
-        let level_idx = (idx / 2) % 5;
+        let level_idx = (idx / 2) % active_levels;
         let is_bid = idx % 2 == 0;
         let target_price = if is_bid {
             initial_bids[level_idx].price
@@ -534,6 +623,9 @@ fn build_clean_session(
         };
 
         let mut new_units = 25_000_000 + u128::from(rng.gen_range(500_000_000));
+        if idx == 2 && d2_qty_salt > 0 {
+            new_units = new_units.saturating_add(d2_qty_salt * 13_337);
+        }
         if new_units == existing_qty {
             new_units += 10_000;
         }
@@ -567,6 +659,42 @@ fn build_clean_session(
         book_before_delta,
         final_book: book,
         last_receipt_ns,
+        step_ns,
+    })
+}
+
+/// Builds a clean session whose `D2` vs `D3` interaction has zero accidental CRC32
+/// collision when `D2` is dropped or reordered after `D3`, without ever mutating
+/// the wire checksum during injection.
+fn build_collision_free_session(spec: &FaultSpec) -> Result<CleanSession, FaultError> {
+    for salt in 0..=MAX_CRC_COLLISION_RETRIES {
+        let session = build_clean_session(
+            &spec.symbol,
+            spec.seed,
+            spec.max_depth,
+            spec.max_staleness,
+            6,
+            salt,
+        )?;
+        let EngineEvent::Delta {
+            bids,
+            asks,
+            checksum,
+            ..
+        } = &session.deltas[3]
+        else {
+            unreachable!("delta list contains only deltas");
+        };
+        let mut probe = session.book_before_delta[2].clone();
+        probe.apply_delta(bids.iter().copied(), asks.iter().copied());
+        if kraken_crc32(&probe) != *checksum {
+            return Ok(session);
+        }
+    }
+
+    Err(FaultError::InvariantViolation {
+        mode: spec.mode,
+        detail: "unable to find collision-free delta sequence within retry bound".to_owned(),
     })
 }
 
@@ -577,10 +705,23 @@ fn append_recovery_tail(
     symbol: &Symbol,
     base_book: &OrderBook,
     start_receipt_ns: u64,
+    step_ns: u64,
     seed: u64,
-) -> Result<(), BookError> {
+) -> Result<(), FaultError> {
     let mut rng = SplitMix64::new(seed ^ 0x4EC0_0E47_1234_5678);
-    let resync_ns = start_receipt_ns + 250_000_000;
+    let transit_ns = if step_ns == 0 {
+        0
+    } else {
+        1_000_000u64.min(step_ns / 2)
+    };
+    let resync_gap = step_ns;
+    let snap_gap = if step_ns == 0 {
+        0
+    } else {
+        (step_ns * 4 / 5).max(1)
+    };
+
+    let resync_ns = checked_add_ns(start_receipt_ns, resync_gap, "recovery resync timestamp")?;
     events.push(EngineEvent::RequestResync {
         at: ReceiptTimeNs::new(resync_ns),
     });
@@ -589,8 +730,8 @@ fn append_recovery_tail(
     let snap_bids: Vec<Level> = recovered_book.bids().copied().collect();
     let snap_asks: Vec<Level> = recovered_book.asks().copied().collect();
     let snap_crc = kraken_crc32(&recovered_book);
-    let snap_exch_ns = resync_ns + 200_000_000;
-    let snap_rcpt_ns = snap_exch_ns + 1_000_000;
+    let snap_exch_ns = checked_add_ns(resync_ns, snap_gap, "recovery snapshot exchange time")?;
+    let snap_rcpt_ns = checked_add_ns(snap_exch_ns, transit_ns, "recovery snapshot receipt time")?;
 
     events.push(EngineEvent::Snapshot {
         symbol: symbol.clone(),
@@ -604,8 +745,14 @@ fn append_recovery_tail(
     });
 
     for step in 0..2u64 {
-        let exch_ns = snap_exch_ns + ((step + 1) * 250_000_000);
-        let rcpt_ns = exch_ns + 1_000_000;
+        let step_offset =
+            (step + 1)
+                .checked_mul(step_ns)
+                .ok_or_else(|| FaultError::InvalidConfiguration {
+                    detail: "recovery delta schedule overflow".to_owned(),
+                })?;
+        let exch_ns = checked_add_ns(snap_exch_ns, step_offset, "recovery delta exchange time")?;
+        let rcpt_ns = checked_add_ns(exch_ns, transit_ns, "recovery delta receipt time")?;
         let is_bid = step % 2 == 0;
         let target_price = if is_bid {
             snap_bids[0].price
@@ -644,7 +791,20 @@ pub fn generate_clean_events(
     max_depth: Option<usize>,
     delta_count: usize,
 ) -> Result<Vec<EngineEvent>, BookError> {
-    let session = build_clean_session(symbol, seed, max_depth, delta_count)?;
+    let session = build_clean_session(
+        symbol,
+        seed,
+        max_depth,
+        Duration::from_millis(DEFAULT_FAULT_STALENESS_MS),
+        delta_count,
+        0,
+    )
+    .map_err(|err| match err {
+        FaultError::Book(book_err) => book_err,
+        other => BookError::InvalidDecimal {
+            input: other.to_string(),
+        },
+    })?;
     let mut events = Vec::with_capacity(2 + session.deltas.len());
     events.push(session.connect);
     events.push(session.snapshot);
@@ -655,35 +815,28 @@ pub fn generate_clean_events(
 /// Builds the fault-injected event stream for stream-level fault modes
 /// (`DroppedDelta`, `ReorderedDelta`, `CorruptedChecksum`, `CrossedBook`, `StaleFeed`).
 pub fn build_fault_events(spec: &FaultSpec) -> Result<Vec<EngineEvent>, FaultError> {
-    let session = build_clean_session(&spec.symbol, spec.seed, spec.max_depth, 6)?;
+    let session = match spec.mode {
+        FaultMode::DroppedDelta | FaultMode::ReorderedDelta => build_collision_free_session(spec)?,
+        _ => build_clean_session(
+            &spec.symbol,
+            spec.seed,
+            spec.max_depth,
+            spec.max_staleness,
+            6,
+            0,
+        )?,
+    };
     let mut events = Vec::with_capacity(14);
     events.push(session.connect);
     events.push(session.snapshot);
 
     match spec.mode {
         FaultMode::DroppedDelta => {
-            // Keep D0, D1; drop D2; emit D3, D4, D5 so D3 triggers ChecksumMismatch
-            // and D4/D5 are suppressed while Invalidated.
+            // Keep D0, D1; drop D2; emit D3, D4, D5 verbatim (original wire checksums
+            // preserved) so D3 triggers ChecksumMismatch at seq=4 and D4/D5 are suppressed.
             events.push(session.deltas[0].clone());
             events.push(session.deltas[1].clone());
-
-            // Guard against a theoretical 1-in-2^32 CRC32 collision between
-            // (book_after_D1 + D3) and (book_after_D2 + D3).
-            let mut d3 = session.deltas[3].clone();
-            if let EngineEvent::Delta {
-                bids,
-                asks,
-                checksum,
-                ..
-            } = &mut d3
-            {
-                let mut probe = session.book_before_delta[2].clone();
-                probe.apply_delta(bids.iter().copied(), asks.iter().copied());
-                if kraken_crc32(&probe) == *checksum {
-                    *checksum ^= 1;
-                }
-            }
-            events.push(d3);
+            events.push(session.deltas[3].clone());
             events.push(session.deltas[4].clone());
             events.push(session.deltas[5].clone());
 
@@ -692,12 +845,13 @@ pub fn build_fault_events(spec: &FaultSpec) -> Result<Vec<EngineEvent>, FaultErr
                 &spec.symbol,
                 &session.final_book,
                 session.last_receipt_ns,
+                session.step_ns,
                 spec.seed,
             )?;
         }
         FaultMode::ReorderedDelta => {
             // Keep D0, D1; swap D2 and D3 while preserving monotonic receipt_ns slots
-            // so the engine observes book/checksum divergence rather than clock regression.
+            // and original wire checksums so D3 diverges at seq=4 due to missing D2.
             events.push(session.deltas[0].clone());
             events.push(session.deltas[1].clone());
 
@@ -706,20 +860,8 @@ pub fn build_fault_events(spec: &FaultSpec) -> Result<Vec<EngineEvent>, FaultErr
             let d2_rcpt = d2.receipt_time();
             let d3_rcpt = d3.receipt_time();
 
-            if let EngineEvent::Delta {
-                timestamps,
-                bids,
-                asks,
-                checksum,
-                ..
-            } = &mut d3
-            {
+            if let EngineEvent::Delta { timestamps, .. } = &mut d3 {
                 timestamps.receipt = d2_rcpt;
-                let mut probe = session.book_before_delta[2].clone();
-                probe.apply_delta(bids.iter().copied(), asks.iter().copied());
-                if kraken_crc32(&probe) == *checksum {
-                    *checksum ^= 1;
-                }
             }
             if let EngineEvent::Delta { timestamps, .. } = &mut d2 {
                 timestamps.receipt = d3_rcpt;
@@ -735,11 +877,14 @@ pub fn build_fault_events(spec: &FaultSpec) -> Result<Vec<EngineEvent>, FaultErr
                 &spec.symbol,
                 &session.final_book,
                 session.last_receipt_ns,
+                session.step_ns,
                 spec.seed,
             )?;
         }
         FaultMode::CorruptedChecksum => {
-            // Keep D0, D1; corrupt D2's wire quantity while retaining its original wire CRC32.
+            // Keep D0, D1; corrupt D2's wire quantity while preserving its original
+            // wire CRC32 verbatim (retrying quantity perturbation if a 1-in-2^32
+            // collision ever occurred).
             events.push(session.deltas[0].clone());
             events.push(session.deltas[1].clone());
 
@@ -751,14 +896,30 @@ pub fn build_fault_events(spec: &FaultSpec) -> Result<Vec<EngineEvent>, FaultErr
                 ..
             } = &mut corrupted_d2
             {
-                if let Some(first_bid) = bids.first_mut() {
-                    let bumped = first_bid.qty.as_decimal().mantissa().saturating_add(10_000);
-                    first_bid.qty = qty_from_micros(bumped)?;
+                let original_qty = bids
+                    .first()
+                    .map(|l| l.qty.as_decimal().mantissa())
+                    .ok_or_else(|| FaultError::InvariantViolation {
+                        mode: FaultMode::CorruptedChecksum,
+                        detail: "D2 unexpectedly missing bid level".to_owned(),
+                    })?;
+
+                let mut diverged = false;
+                for attempt in 1..=MAX_CRC_COLLISION_RETRIES {
+                    let bumped = original_qty.saturating_add(attempt * 10_000);
+                    bids[0].qty = qty_from_micros(bumped)?;
+                    let mut probe = session.book_before_delta[2].clone();
+                    probe.apply_delta(bids.iter().copied(), asks.iter().copied());
+                    if kraken_crc32(&probe) != *checksum {
+                        diverged = true;
+                        break;
+                    }
                 }
-                let mut probe = session.book_before_delta[2].clone();
-                probe.apply_delta(bids.iter().copied(), asks.iter().copied());
-                if kraken_crc32(&probe) == *checksum {
-                    *checksum ^= 1;
+                if !diverged {
+                    return Err(FaultError::InvariantViolation {
+                        mode: FaultMode::CorruptedChecksum,
+                        detail: "wire quantity corruption failed to diverge CRC32".to_owned(),
+                    });
                 }
             }
             events.push(corrupted_d2);
@@ -771,11 +932,12 @@ pub fn build_fault_events(spec: &FaultSpec) -> Result<Vec<EngineEvent>, FaultErr
                 &spec.symbol,
                 &session.final_book,
                 session.last_receipt_ns,
+                session.step_ns,
                 spec.seed,
             )?;
         }
         FaultMode::CrossedBook => {
-            // Keep D0, D1; replace D2 with a crossed bid (>= best_ask) whose CRC32
+            // Keep D0, D1; replace D2 with a crossed bid (> best_ask) whose CRC32
             // is recomputed validly so the CrossedBook guard fires independently of CRC32.
             events.push(session.deltas[0].clone());
             events.push(session.deltas[1].clone());
@@ -817,29 +979,47 @@ pub fn build_fault_events(spec: &FaultSpec) -> Result<Vec<EngineEvent>, FaultErr
                 &spec.symbol,
                 &session.final_book,
                 session.last_receipt_ns,
+                session.step_ns,
                 spec.seed,
             )?;
         }
         FaultMode::StaleFeed => {
-            // Keep D0, D1, D2; inject a deterministic Tick past max_staleness,
-            // then a suppressed post-gap delta, then clean resync recovery.
+            // Keep D0, D1, D2; inject a deterministic Tick strictly exceeding
+            // `max_staleness`, then a suppressed post-gap delta, then clean resync recovery.
             events.push(session.deltas[0].clone());
             events.push(session.deltas[1].clone());
             events.push(session.deltas[2].clone());
 
+            let limit_ns = u64::try_from(spec.max_staleness.as_nanos()).map_err(|_| {
+                FaultError::InvalidConfiguration {
+                    detail: "max_staleness exceeds u64 nanosecond timestamp range".to_owned(),
+                }
+            })?;
+            let stale_margin_ns = 1_000_000_000u64.min(limit_ns.max(1));
             let last_live_rcpt = session.deltas[2].receipt_time().as_nanos();
-            let limit_ns = u64::try_from(spec.max_staleness.as_nanos()).unwrap_or(u64::MAX);
-            let stale_tick_ns = last_live_rcpt
-                .saturating_add(limit_ns)
-                .saturating_add(1_000_000_000);
+            let stale_tick_ns = checked_add_ns(
+                checked_add_ns(last_live_rcpt, limit_ns, "stale tick base")?,
+                stale_margin_ns,
+                "stale tick margin",
+            )?;
             events.push(EngineEvent::Tick {
                 now: ReceiptTimeNs::new(stale_tick_ns),
             });
 
             // A post-invalidation delta that must be suppressed while Invalidated.
             let mut suppressed_delta = session.deltas[3].clone();
-            let post_gap_exch = stale_tick_ns + 99_000_000;
-            let post_gap_rcpt = stale_tick_ns + 100_000_000;
+            let post_gap_step = if session.step_ns == 0 {
+                0
+            } else {
+                100_000_000u64.min(session.step_ns)
+            };
+            let post_gap_rcpt =
+                checked_add_ns(stale_tick_ns, post_gap_step, "post-stale delta receipt")?;
+            let post_gap_exch = post_gap_rcpt.saturating_sub(if post_gap_step == 0 {
+                0
+            } else {
+                1_000_000u64.min(post_gap_step / 2)
+            });
             if let EngineEvent::Delta { timestamps, .. } = &mut suppressed_delta {
                 *timestamps = EventTimestamps::new(
                     ExchangeTimeNs::new(post_gap_exch),
@@ -853,6 +1033,7 @@ pub fn build_fault_events(spec: &FaultSpec) -> Result<Vec<EngineEvent>, FaultErr
                 &spec.symbol,
                 &session.final_book,
                 post_gap_rcpt,
+                session.step_ns,
                 spec.seed,
             )?;
         }
@@ -876,6 +1057,7 @@ pub fn run_fault_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, Fault
 
 fn run_stream_fault_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, FaultError> {
     let events = build_fault_events(spec)?;
+    let total_events = events.len() as u64;
     let config = spec.engine_config();
 
     let report_a = replay_events(config.clone(), events.clone())?;
@@ -883,38 +1065,69 @@ fn run_stream_fault_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, Fa
     let double_replay_identical =
         report_a == report_b && report_a.trace_sha256 == report_b.trace_sha256;
 
+    // Exact sequence numbers where the injected fault MUST fire:
+    // - Connect(0), Snapshot(1), D0(2), D1(3), FaultEvent(4) for Dropped/Reordered/Corrupted/Crossed
+    // - Connect(0), Snapshot(1), D0(2), D1(3), D2(4), StaleTick(5) for StaleFeed
     let detected = match spec.mode {
-        FaultMode::DroppedDelta | FaultMode::ReorderedDelta | FaultMode::CorruptedChecksum => {
+        FaultMode::DroppedDelta => {
             report_a
                 .first_invalidation
                 .as_ref()
-                .is_some_and(|inv| inv.cause.starts_with("checksum_mismatch("))
-                && report_a.stats.checksum_mismatches >= 1
-                && report_a.stats.quotes_suppressed >= 1
+                .is_some_and(|inv| inv.seq == 4 && inv.cause.starts_with("checksum_mismatch("))
+                && report_a.stats.invalidations == 1
+                && report_a.stats.checksum_mismatches == 1
+                && report_a.stats.crossed_books == 0
+                && report_a.stats.stale_events == 0
+                // Offending D3 plus two post-invalidation deltas (D4, D5) suppressed.
+                && report_a.stats.quotes_suppressed == 3
+        }
+        FaultMode::ReorderedDelta | FaultMode::CorruptedChecksum => {
+            report_a
+                .first_invalidation
+                .as_ref()
+                .is_some_and(|inv| inv.seq == 4 && inv.cause.starts_with("checksum_mismatch("))
+                && report_a.stats.invalidations == 1
+                && report_a.stats.checksum_mismatches == 1
+                && report_a.stats.crossed_books == 0
+                && report_a.stats.stale_events == 0
+                // Offending delta plus three post-invalidation deltas suppressed.
+                && report_a.stats.quotes_suppressed == 4
         }
         FaultMode::CrossedBook => {
             report_a
                 .first_invalidation
                 .as_ref()
-                .is_some_and(|inv| inv.cause.starts_with("crossed_book("))
-                && report_a.stats.crossed_books >= 1
+                .is_some_and(|inv| inv.seq == 4 && inv.cause.starts_with("crossed_book("))
+                && report_a.stats.invalidations == 1
+                && report_a.stats.crossed_books == 1
                 && report_a.stats.checksum_mismatches == 0
-                && report_a.stats.quotes_suppressed >= 1
+                && report_a.stats.stale_events == 0
+                // Offending crossed delta plus three post-invalidation deltas suppressed.
+                && report_a.stats.quotes_suppressed == 4
         }
         FaultMode::StaleFeed => {
             report_a
                 .first_invalidation
                 .as_ref()
-                .is_some_and(|inv| inv.cause.starts_with("stale_feed("))
-                && report_a.stats.stale_events >= 1
-                && report_a.stats.quotes_suppressed >= 1
+                .is_some_and(|inv| inv.seq == 5 && inv.cause.starts_with("stale_feed("))
+                && report_a.stats.invalidations == 1
+                && report_a.stats.stale_events == 1
+                && report_a.stats.checksum_mismatches == 0
+                && report_a.stats.crossed_books == 0
+                // Post-stale delta suppressed while Invalidated.
+                && report_a.stats.quotes_suppressed == 1
         }
         FaultMode::TornJournal => unreachable!(),
     };
 
     let recovered = report_a.final_state == "Live"
-        && report_a.stats.resyncs_completed >= 1
-        && report_a.last_quote.is_some();
+        && report_a.stats.resyncs_completed == 1
+        && report_a.stats.snapshots_applied == 2
+        && report_a.stats.events_processed == total_events
+        && report_a
+            .last_quote
+            .as_ref()
+            .is_some_and(|q| q.seq == total_events - 1);
     let zero_leaks = report_a.stats.non_live_quotes_emitted == 0;
     let passed = detected && recovered && zero_leaks && double_replay_identical;
 
@@ -937,7 +1150,14 @@ fn run_stream_fault_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, Fa
 fn run_torn_journal_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, FaultError> {
     // Generate 7 deltas: first 6 (8 total frames with Connect+Snapshot) are cleanly committed;
     // the 7th delta (frame seq 8) is truncated mid-write to simulate a power-loss crash.
-    let session = build_clean_session(&spec.symbol, spec.seed, spec.max_depth, 7)?;
+    let session = build_clean_session(
+        &spec.symbol,
+        spec.seed,
+        spec.max_depth,
+        spec.max_staleness,
+        7,
+        0,
+    )?;
     let committed_events: Vec<EngineEvent> = std::iter::once(session.connect)
         .chain(std::iter::once(session.snapshot))
         .chain(session.deltas[..6].iter().cloned())
@@ -976,6 +1196,8 @@ fn run_torn_journal_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, Fa
     };
 
     let full_bytes = fs::read(&journal_path)?;
+    let expected_committed_bytes = full_bytes[..committed_bytes as usize].to_vec();
+    let expected_committed_sha256 = sha256_bytes_hex(&expected_committed_bytes);
     let torn_len = committed_bytes + cut_bytes;
     let expected_quarantine_bytes =
         full_bytes[committed_bytes as usize..torn_len as usize].to_vec();
@@ -999,26 +1221,35 @@ fn run_torn_journal_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, Fa
         Some(qpath) => fs::read(qpath).is_ok_and(|bytes| bytes == expected_quarantine_bytes),
         None => false,
     };
+    let recovered_file_bytes = fs::read(&journal_path)?;
+    let committed_prefix_exact_match = recovered_file_bytes == expected_committed_bytes;
 
-    // 3. Generate and verify SHA-256 manifest over recovered journal.
+    // 3. Generate and verify SHA-256 manifest over recovered journal, confirming it
+    //    matches the pre-crash committed bytes digest verbatim.
     let manifest = SessionManifest::from_journal(&journal_path, &spec.symbol, spec.max_depth)?;
     manifest.write_to(&manifest_path)?;
-    let manifest_verified = manifest.verify_journal(&journal_path).is_ok();
+    let manifest_verified = manifest.verify_journal(&journal_path).is_ok()
+        && manifest.journal_sha256 == expected_committed_sha256;
 
-    // 4. Double-replay the recovered, manifest-verified binary journal.
+    // 4. Double-replay the recovered, manifest-verified binary journal and verify it
+    //    matches direct replay of the pre-crash committed event prefix.
     let config = spec.engine_config();
+    let direct_expected = replay_events(config.clone(), committed_events)?;
     let report_a = replay_journal(config.clone(), &journal_path, Some(&manifest_path))?;
     let report_b = replay_journal(config, &journal_path, Some(&manifest_path))?;
-    let double_replay_identical =
-        report_a == report_b && report_a.trace_sha256 == report_b.trace_sha256;
+    let double_replay_identical = report_a == report_b
+        && report_a.trace_sha256 == report_b.trace_sha256
+        && report_a == direct_expected;
 
     let detected =
         strict_read_rejected && recovery.truncated_bytes == cut_bytes && quarantine_exact_match;
-    let recovered = recovery.valid_frames == committed_frames
+    let recovered = committed_prefix_exact_match
+        && recovery.valid_frames == committed_frames
         && recovery.valid_bytes == committed_bytes
         && manifest_verified
         && report_a.final_state == "Live"
-        && report_a.stats.events_processed == committed_frames;
+        && report_a.stats.events_processed == committed_frames
+        && report_a.stats.invalidations == 0;
     let zero_leaks = report_a.stats.non_live_quotes_emitted == 0;
     let passed = detected && recovered && zero_leaks && double_replay_identical;
 
@@ -1028,6 +1259,7 @@ fn run_torn_journal_scenario(spec: &FaultSpec) -> Result<FaultScenarioReport, Fa
         truncated_bytes: recovery.truncated_bytes,
         quarantined_bytes: expected_quarantine_bytes.len() as u64,
         quarantine_exact_match,
+        committed_prefix_exact_match,
         strict_read_rejected,
         tail_reason: recovery.tail_reason.unwrap_or_else(|| "unknown".to_owned()),
         recovered_frames: recovery.valid_frames,
@@ -1139,7 +1371,6 @@ mod tests {
         assert!(suite_a.all_deterministic);
         assert!(suite_a.all_passed);
 
-        // Verify each mode triggered its exact distinct mechanism.
         let by_mode = |m: FaultMode| {
             suite_a
                 .scenarios
@@ -1148,64 +1379,98 @@ mod tests {
                 .expect("mode present")
         };
 
-        assert!(
-            by_mode(FaultMode::DroppedDelta)
-                .replay
-                .first_invalidation
-                .as_ref()
-                .unwrap()
-                .cause
-                .starts_with("checksum_mismatch(")
-        );
-        assert!(
-            by_mode(FaultMode::ReorderedDelta)
-                .replay
-                .first_invalidation
-                .as_ref()
-                .unwrap()
-                .cause
-                .starts_with("checksum_mismatch(")
-        );
-        assert!(
-            by_mode(FaultMode::CorruptedChecksum)
-                .replay
-                .first_invalidation
-                .as_ref()
-                .unwrap()
-                .cause
-                .starts_with("checksum_mismatch(")
-        );
+        for mode in [
+            FaultMode::DroppedDelta,
+            FaultMode::ReorderedDelta,
+            FaultMode::CorruptedChecksum,
+        ] {
+            let sc = by_mode(mode);
+            let inv = sc.replay.first_invalidation.as_ref().unwrap();
+            assert_eq!(inv.seq, 4);
+            assert!(inv.cause.starts_with("checksum_mismatch("));
+            assert_eq!(sc.replay.stats.invalidations, 1);
+            assert_eq!(sc.replay.stats.checksum_mismatches, 1);
+        }
+
         let crossed = by_mode(FaultMode::CrossedBook);
-        assert!(
-            crossed
-                .replay
-                .first_invalidation
-                .as_ref()
-                .unwrap()
-                .cause
-                .starts_with("crossed_book(")
-        );
+        let crossed_inv = crossed.replay.first_invalidation.as_ref().unwrap();
+        assert_eq!(crossed_inv.seq, 4);
+        assert!(crossed_inv.cause.starts_with("crossed_book("));
         assert_eq!(crossed.replay.stats.checksum_mismatches, 0);
         assert_eq!(crossed.replay.stats.crossed_books, 1);
 
         let stale = by_mode(FaultMode::StaleFeed);
-        assert!(
-            stale
-                .replay
-                .first_invalidation
-                .as_ref()
-                .unwrap()
-                .cause
-                .starts_with("stale_feed(")
-        );
+        let stale_inv = stale.replay.first_invalidation.as_ref().unwrap();
+        assert_eq!(stale_inv.seq, 5);
+        assert!(stale_inv.cause.starts_with("stale_feed("));
         assert_eq!(stale.replay.stats.stale_events, 1);
 
         let torn = by_mode(FaultMode::TornJournal);
         let jr = torn.journal_recovery.as_ref().unwrap();
         assert!(jr.strict_read_rejected);
         assert!(jr.quarantine_exact_match);
+        assert!(jr.committed_prefix_exact_match);
         assert!(jr.manifest_verified);
         assert_eq!(jr.recovered_frames, jr.committed_frames_before_crash);
+    }
+
+    #[test]
+    fn fault_modes_handle_depth_one_large_depth_tight_and_zero_staleness_and_reject_unrepresentable_max()
+     {
+        let sym = btc_usd();
+
+        // Depth 1, tight staleness (300ms), zero staleness, and huge depth (200_000) must all
+        // genuinely trigger each mode's exact mechanism without checksum faking or underflow.
+        for depth in [Some(1), Some(3), Some(200_000), None] {
+            for staleness in [
+                Duration::ZERO,
+                Duration::from_millis(300),
+                Duration::from_secs(5),
+            ] {
+                for mode in FaultMode::ALL {
+                    let spec = FaultSpec {
+                        mode,
+                        seed: 0,
+                        symbol: sym.clone(),
+                        max_depth: depth,
+                        max_staleness: staleness,
+                    };
+                    let report = run_fault_scenario(&spec).unwrap_or_else(|e| {
+                        panic!("mode={mode} depth={depth:?} staleness={staleness:?} failed: {e}")
+                    });
+                    assert!(
+                        report.passed,
+                        "mode={mode} depth={depth:?} staleness={staleness:?} did not pass: {report:?}"
+                    );
+                }
+            }
+        }
+
+        // Unrepresentable Duration::MAX for StaleFeed must return InvalidConfiguration cleanly.
+        let max_stale = FaultSpec {
+            mode: FaultMode::StaleFeed,
+            seed: 0,
+            symbol: sym.clone(),
+            max_depth: Some(10),
+            max_staleness: Duration::MAX,
+        };
+        assert!(matches!(
+            run_fault_scenario(&max_stale),
+            Err(FaultError::InvalidConfiguration { .. })
+        ));
+
+        // Zero max_depth must fail cleanly with BookError::InvalidMaxDepth.
+        let zero_depth = FaultSpec {
+            mode: FaultMode::DroppedDelta,
+            seed: 0,
+            symbol: sym,
+            max_depth: Some(0),
+            max_staleness: Duration::from_secs(5),
+        };
+        assert!(matches!(
+            run_fault_scenario(&zero_depth),
+            Err(FaultError::Book(BookError::InvalidDepth { depth: 0 }))
+        ));
     }
 
     #[test]
