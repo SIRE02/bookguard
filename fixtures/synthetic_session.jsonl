@@ -1,0 +1,10 @@
+{"kind":"connect","at_ns":1000000000}
+{"kind":"snapshot","symbol":"BTC/USD","exchange_ns":1000000000,"receipt_ns":1001000000,"bids":[{"price":"95000.10","qty":"1.25000000"},{"price":"94999.50","qty":"2.50000000"}],"asks":[{"price":"95000.20","qty":"0.00450000"},{"price":"95001.00","qty":"3.00000000"}],"checksum":1918262007}
+{"kind":"delta","symbol":"BTC/USD","exchange_ns":1500000000,"receipt_ns":1501000000,"bids":[{"price":"95000.15","qty":"0.80000000"}],"asks":[{"price":"95000.20","qty":"0.00900000"}],"checksum":2087253461}
+{"kind":"delta","symbol":"BTC/USD","exchange_ns":2000000000,"receipt_ns":2001000000,"bids":[{"price":"95000.18","qty":"0.25000000"}],"asks":[],"checksum":2207713834}
+{"kind":"delta","symbol":"BTC/USD","exchange_ns":2200000000,"receipt_ns":2201000000,"bids":[{"price":"95000.19","qty":"0.10000000"}],"asks":[],"checksum":12345}
+{"kind":"request_resync","at_ns":2500000000}
+{"kind":"snapshot","symbol":"BTC/USD","exchange_ns":3000000000,"receipt_ns":3001000000,"bids":[{"price":"95001.00","qty":"1.00000000"},{"price":"95000.50","qty":"2.00000000"}],"asks":[{"price":"95001.20","qty":"0.50000000"},{"price":"95002.00","qty":"1.50000000"}],"checksum":301785718}
+{"kind":"tick","now_ns":9000000000}
+{"kind":"request_resync","at_ns":9100000000}
+{"kind":"snapshot","symbol":"BTC/USD","exchange_ns":9200000000,"receipt_ns":9201000000,"bids":[{"price":"95001.00","qty":"1.00000000"},{"price":"95000.50","qty":"2.00000000"}],"asks":[{"price":"95001.20","qty":"0.50000000"},{"price":"95002.00","qty":"1.50000000"}],"checksum":301785718}

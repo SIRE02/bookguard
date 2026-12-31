@@ -16,6 +16,7 @@ name = "bookguard-cli"
 version = "0.1.0-dev"
 dependencies = [
  "bookguard-core",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 # BookGuard roadmap
 
-**Active phase — P02 (State machine, crash-safe capture & replay).** `P01` (`B-0001`–`B-0004`) is verified and landed on `main` (`62c8acf`). Executing `B-0005`–`B-0007` toward `v0.1.0` readiness. Authorised spend is `₹0` with zero trading exposure.
+**Active phase — P02 Complete (`B-0005`–`B-0007` verified; `v0.1.0` release-ready pending owner sign-off); next phase is P03 (Fault injection, property tests & offline demo).** Authorised spend is `₹0` with zero trading exposure.
 
 ## How to read the project
 

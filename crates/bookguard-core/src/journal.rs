@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -225,7 +225,7 @@ pub struct JournalFrame {
     pub record: JournalRecord,
 }
 
-/// Receipt returned when [`JournalWriter::append`] persists a frame.
+/// Receipt returned when [`JournalWriter::append_event`] / [`JournalWriter::append_record`] persists a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameReceipt {
     pub seq: u64,
@@ -239,12 +239,13 @@ pub struct FrameReceipt {
 pub enum TornTailReason {
     /// Fewer than 16 header bytes remained at EOF.
     TruncatedHeader { bytes_present: u64 },
-    /// Frame header was intact and matched `expected_seq`, but payload was truncated before EOF.
+    /// Frame header was intact and matched `expected_seq`, with no valid successor frames,
+    /// and payload was truncated before EOF.
     TruncatedPayload {
         expected_len: u32,
         available_len: u64,
     },
-    /// Frame reached exact EOF but failed CRC32 or sequence check (e.g. partial sector flush).
+    /// Frame reached exact EOF with no valid successor frames, but failed CRC32 or sequence check.
     CorruptTailFrame {
         expected_seq: u64,
         actual_seq: u64,
@@ -321,6 +322,13 @@ pub enum JournalError {
     Io(io::Error),
     Json(serde_json::Error),
     Domain(BookError),
+    /// Journal is currently locked by another active writer or recovery operation.
+    Locked {
+        path: String,
+    },
+    /// Writer encountered an uncertain I/O or sync failure and is permanently poisoned;
+    /// callers must close it and reopen or recover the journal from disk.
+    WriterPoisoned,
     CorruptHeader {
         detail: String,
     },
@@ -350,6 +358,16 @@ impl fmt::Display for JournalError {
             Self::Io(err) => write!(f, "journal I/O error: {err}"),
             Self::Json(err) => write!(f, "journal JSON error: {err}"),
             Self::Domain(err) => write!(f, "journal domain validation error: {err}"),
+            Self::Locked { path } => {
+                write!(
+                    f,
+                    "journal {path:?} is exclusively locked by another writer or recovery"
+                )
+            }
+            Self::WriterPoisoned => write!(
+                f,
+                "journal writer is poisoned after an uncertain I/O failure; reopen or recover journal"
+            ),
             Self::CorruptHeader { detail } => write!(f, "corrupt journal header: {detail}"),
             Self::PayloadTooLarge { size, max } => {
                 write!(f, "frame payload size {size} exceeds max {max}")
@@ -421,52 +439,95 @@ pub fn frame_crc32(seq: u64, payload_len: u32, payload: &[u8]) -> u32 {
     hasher.finalize()
 }
 
-/// Append-only CRC32-framed binary capture journal writer with explicit `fsync`.
+/// Ensures directory-entry durability on platforms requiring explicit parent-directory
+/// synchronization (Unix filesystems such as ext4/XFS/APFS).
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = File::open(parent)?;
+        dir.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn lock_exclusive(file: &File, path: &Path) -> Result<(), JournalError> {
+    file.try_lock().map_err(|err| match err {
+        TryLockError::WouldBlock => JournalError::Locked {
+            path: path.display().to_string(),
+        },
+        TryLockError::Error(io_err) => JournalError::Io(io_err),
+    })
+}
+
+/// Append-only CRC32-framed binary capture journal writer holding an exclusive
+/// OS file lock and enforcing explicit `fsync` durability.
+///
+/// Any uncertain I/O or sync failure poisons the writer permanently so callers
+/// cannot accidentally emit duplicate sequence numbers or corrupt offsets.
 #[derive(Debug)]
 pub struct JournalWriter {
     file: File,
     next_seq: u64,
     bytes_written: u64,
     sync_mode: SyncMode,
+    poisoned: bool,
 }
 
 impl JournalWriter {
     /// Creates a brand-new binary journal file, refusing to overwrite an existing file,
-    /// writes the 8-byte `BGJL` header, and calls `sync_all()`.
+    /// acquires an exclusive OS file lock, writes the 8-byte `BGJL` header, calls
+    /// `sync_all()`, and synchronizes the parent directory entry.
     pub fn create_new(path: impl AsRef<Path>, sync_mode: SyncMode) -> Result<Self, JournalError> {
+        let path = path.as_ref();
         let mut file = OpenOptions::new()
             .write(true)
             .read(true)
             .create_new(true)
-            .open(path.as_ref())?;
+            .open(path)?;
+
+        lock_exclusive(&file, path)?;
 
         let header = encode_file_header();
         file.write_all(&header)?;
         file.flush()?;
         file.sync_all()?;
+        sync_parent_dir(path)?;
 
         Ok(Self {
             file,
             next_seq: 0,
             bytes_written: FILE_HEADER_LEN as u64,
             sync_mode,
+            poisoned: false,
         })
     }
 
-    /// Opens an existing clean journal for appending.
+    /// Opens an existing clean journal for appending under an exclusive OS file lock.
     ///
-    /// Strictly validates all existing frames first and refuses to append if
-    /// an unrecovered torn tail or mid-file corruption is present.
+    /// Scans all existing bytes through the **same locked handle**, refusing to
+    /// append if an unrecovered torn tail or mid-file corruption is present.
     pub fn open_append(path: impl AsRef<Path>, sync_mode: SyncMode) -> Result<Self, JournalError> {
-        let scan = scan_journal(path.as_ref())?;
+        let path = path.as_ref();
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        lock_exclusive(&file, path)?;
+
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+
+        let scan = scan_journal_bytes(&bytes)?;
         if let Some(torn) = scan.torn_tail {
             return Err(JournalError::TornTailUnrecovered(torn));
         }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path.as_ref())?;
         file.seek(SeekFrom::Start(scan.valid_bytes))?;
 
         Ok(Self {
@@ -474,6 +535,7 @@ impl JournalWriter {
             next_seq: scan.frames.len() as u64,
             bytes_written: scan.valid_bytes,
             sync_mode,
+            poisoned: false,
         })
     }
 
@@ -489,6 +551,12 @@ impl JournalWriter {
         self.bytes_written
     }
 
+    /// Returns `true` if this writer has been poisoned by an uncertain I/O failure.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     /// Appends one [`EngineEvent`] as a CRC32-framed record.
     pub fn append_event(&mut self, event: &EngineEvent) -> Result<FrameReceipt, JournalError> {
         let record = JournalRecord::from_event(event);
@@ -497,7 +565,11 @@ impl JournalWriter {
 
     /// Appends one [`JournalRecord`] as a CRC32-framed record.
     pub fn append_record(&mut self, record: &JournalRecord) -> Result<FrameReceipt, JournalError> {
-        // Validate domain semantics before persisting to disk.
+        if self.poisoned {
+            return Err(JournalError::WriterPoisoned);
+        }
+
+        // Validate domain semantics before touching disk.
         let _ = record.to_event()?;
 
         let payload = serde_json::to_vec(record)?;
@@ -519,10 +591,21 @@ impl JournalWriter {
         frame.extend_from_slice(&crc.to_le_bytes());
         frame.extend_from_slice(&payload);
 
-        self.file.write_all(&frame)?;
+        // Once we attempt to mutate disk, any failure leaves disk state uncertain
+        // so we poison this writer immediately.
+        if let Err(err) = self.file.write_all(&frame) {
+            self.poisoned = true;
+            return Err(err.into());
+        }
         if self.sync_mode == SyncMode::AlwaysFsync {
-            self.file.flush()?;
-            self.file.sync_all()?;
+            if let Err(err) = self.file.flush() {
+                self.poisoned = true;
+                return Err(err.into());
+            }
+            if let Err(err) = self.file.sync_all() {
+                self.poisoned = true;
+                return Err(err.into());
+            }
         }
 
         let frame_bytes = frame.len() as u64;
@@ -539,8 +622,17 @@ impl JournalWriter {
 
     /// Explicitly flushes buffered writes and invokes `sync_all()`.
     pub fn flush_and_sync(&mut self) -> Result<(), JournalError> {
-        self.file.flush()?;
-        self.file.sync_all()?;
+        if self.poisoned {
+            return Err(JournalError::WriterPoisoned);
+        }
+        if let Err(err) = self.file.flush() {
+            self.poisoned = true;
+            return Err(err.into());
+        }
+        if let Err(err) = self.file.sync_all() {
+            self.poisoned = true;
+            return Err(err.into());
+        }
         Ok(())
     }
 }
@@ -582,18 +674,68 @@ fn validate_file_header(bytes: &[u8]) -> Result<(), JournalError> {
     Ok(())
 }
 
-/// Scans a binary journal read-only, verifying every frame header, sequence number,
+/// Checks whether any independently valid successor frame (`seq > expected_seq`)
+/// exists anywhere in `bytes` at or after `search_start`.
+///
+/// Prevents a corrupted `payload_len` (even combined with additional corruption
+/// in intermediate frames) from tricking crash recovery into classifying mid-file
+/// corruption as a torn tail and destroying intact later frames.
+fn find_valid_successor_frame(
+    bytes: &[u8],
+    search_start: usize,
+    expected_seq: u64,
+) -> Option<(u64, u64)> {
+    let file_len = bytes.len();
+    if search_start + FRAME_HEADER_LEN >= file_len {
+        return None;
+    }
+
+    let search_end = file_len.saturating_sub(FRAME_HEADER_LEN);
+
+    for pos in search_start..=search_end {
+        let cand_seq = u64::from_le_bytes(bytes[pos..pos + 8].try_into().expect("8-byte slice"));
+        if cand_seq <= expected_seq {
+            continue;
+        }
+        let payload_len =
+            u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().expect("4-byte slice"));
+        if payload_len == 0 || (payload_len as usize) > MAX_FRAME_PAYLOAD_BYTES {
+            continue;
+        }
+        let payload_start = pos + FRAME_HEADER_LEN;
+        let Some(frame_end) = payload_start.checked_add(payload_len as usize) else {
+            continue;
+        };
+        if frame_end > file_len {
+            continue;
+        }
+        let payload = &bytes[payload_start..frame_end];
+        if payload.first() != Some(&b'{') || payload.last() != Some(&b'}') {
+            continue;
+        }
+        let stored_crc =
+            u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().expect("4-byte slice"));
+        if frame_crc32(cand_seq, payload_len, payload) != stored_crc {
+            continue;
+        }
+        if let Ok(record) = serde_json::from_slice::<JournalRecord>(payload)
+            && record.to_event().is_ok()
+        {
+            return Some((cand_seq, pos as u64));
+        }
+    }
+
+    None
+}
+
+/// Scans in-memory binary journal bytes, verifying every frame header, sequence number,
 /// IEEE CRC32, and domain record payload.
 ///
-/// Distinguishes an EOF torn tail (returned in `JournalScan.torn_tail`) from
-/// mid-file corruption (returned as `Err(JournalError::MidFileCorruption)` so
-/// valid trailing frames are never silently discarded).
-pub fn scan_journal(path: impl AsRef<Path>) -> Result<JournalScan, JournalError> {
-    let mut file = File::open(path.as_ref())?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-
-    validate_file_header(&bytes)?;
+/// Before classifying any unreadable/corrupt tail as a recoverable torn tail, checks
+/// for independently valid successor frames (`expected_seq + 1`) in the remaining bytes
+/// so mid-file length corruption can NEVER silently destroy intact later frames.
+pub fn scan_journal_bytes(bytes: &[u8]) -> Result<JournalScan, JournalError> {
+    validate_file_header(bytes)?;
 
     let file_len = bytes.len() as u64;
     let mut offset = FILE_HEADER_LEN as u64;
@@ -660,6 +802,18 @@ pub fn scan_journal(path: impl AsRef<Path>) -> Result<JournalScan, JournalError>
 
         let frame_end = payload_start.saturating_add(payload_len_u64);
         if frame_end > file_len {
+            if let Some((later_seq, successor_offset)) =
+                find_valid_successor_frame(bytes, off_usize + FRAME_HEADER_LEN, expected_seq)
+            {
+                return Err(JournalError::MidFileCorruption {
+                    offset,
+                    expected_seq,
+                    detail: format!(
+                        "corrupt frame length {payload_len} exceeds EOF, but valid successor frame seq={later_seq} exists at byte offset {successor_offset}"
+                    ),
+                });
+            }
+
             if seq == expected_seq {
                 torn_tail = Some(TornTailInfo {
                     valid_bytes: offset,
@@ -685,6 +839,18 @@ pub fn scan_journal(path: impl AsRef<Path>) -> Result<JournalScan, JournalError>
 
         if seq != expected_seq || actual_crc != stored_crc {
             if frame_end == file_len {
+                if let Some((later_seq, successor_offset)) =
+                    find_valid_successor_frame(bytes, off_usize + FRAME_HEADER_LEN, expected_seq)
+                {
+                    return Err(JournalError::MidFileCorruption {
+                        offset,
+                        expected_seq,
+                        detail: format!(
+                            "corrupt frame reaches EOF, but valid successor frame seq={later_seq} exists at byte offset {successor_offset}"
+                        ),
+                    });
+                }
+
                 torn_tail = Some(TornTailInfo {
                     valid_bytes: offset,
                     trailing_bytes: remaining,
@@ -740,6 +906,14 @@ pub fn scan_journal(path: impl AsRef<Path>) -> Result<JournalScan, JournalError>
     })
 }
 
+/// Scans a binary journal file read-only without mutating it.
+pub fn scan_journal(path: impl AsRef<Path>) -> Result<JournalScan, JournalError> {
+    let mut file = File::open(path.as_ref())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    scan_journal_bytes(&bytes)
+}
+
 /// Strictly reads all frames from a clean binary journal, failing on any
 /// unrecovered torn tail or corruption.
 pub fn read_journal_strict(path: impl AsRef<Path>) -> Result<Vec<JournalFrame>, JournalError> {
@@ -750,16 +924,25 @@ pub fn read_journal_strict(path: impl AsRef<Path>) -> Result<Vec<JournalFrame>, 
     Ok(scan.frames)
 }
 
-/// Recovers a journal with a torn tail by first writing and `fsync`ing the exact
-/// trailing bytes into a quarantine sidecar file, then truncating and `fsync`ing
-/// the journal back to the last verified frame boundary.
-///
-/// Fails loudly without modifying the file if mid-file corruption is detected.
-/// If the journal is already clean, performs no mutation and returns a zero-truncation report.
+/// Recovers a journal with a torn tail under an exclusive OS file lock using a
+/// single locked file handle for scanning, quarantining, and truncating:
+/// 1. Acquires an exclusive lock on the journal file.
+/// 2. Scans the locked handle's bytes (failing loudly on mid-file corruption).
+/// 3. Persists and `fsync`s the exact trailing bytes to a new quarantine sidecar file
+///    and synchronizes its parent directory entry BEFORE truncating the journal.
+/// 4. Truncates the locked journal handle to `valid_bytes` and calls `sync_all()`.
 pub fn recover_journal(path: impl AsRef<Path>) -> Result<RecoveryReport, JournalError> {
     let journal_path = path.as_ref();
-    let scan = scan_journal(journal_path)?;
+    let mut jfile = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(journal_path)?;
+    lock_exclusive(&jfile, journal_path)?;
 
+    let mut bytes = Vec::new();
+    jfile.read_to_end(&mut bytes)?;
+
+    let scan = scan_journal_bytes(&bytes)?;
     let Some(torn) = scan.torn_tail else {
         return Ok(RecoveryReport {
             journal_path: journal_path.display().to_string(),
@@ -772,31 +955,24 @@ pub fn recover_journal(path: impl AsRef<Path>) -> Result<RecoveryReport, Journal
     };
 
     let quarantine_path = next_quarantine_path(journal_path, torn.valid_bytes);
+    let trailing = &bytes[torn.valid_bytes as usize..];
 
-    // 1. Read exact trailing bytes from the journal.
-    let mut reader = File::open(journal_path)?;
-    reader.seek(SeekFrom::Start(torn.valid_bytes))?;
-    let mut trailing = Vec::with_capacity(torn.trailing_bytes as usize);
-    reader.read_to_end(&mut trailing)?;
-    drop(reader);
-
-    // 2. Persist and fsync the quarantine file BEFORE truncating the journal.
+    // Persist and fsync the quarantine sidecar + its parent directory BEFORE truncating.
     {
         let mut qfile = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&quarantine_path)?;
-        qfile.write_all(&trailing)?;
+        qfile.write_all(trailing)?;
         qfile.flush()?;
         qfile.sync_all()?;
+        sync_parent_dir(&quarantine_path)?;
     }
 
-    // 3. Truncate the journal to the last verified frame boundary and fsync.
-    {
-        let jfile = OpenOptions::new().write(true).open(journal_path)?;
-        jfile.set_len(torn.valid_bytes)?;
-        jfile.sync_all()?;
-    }
+    // Truncate and fsync through the exact same exclusively locked handle.
+    jfile.set_len(torn.valid_bytes)?;
+    jfile.sync_all()?;
+    sync_parent_dir(journal_path)?;
 
     Ok(RecoveryReport {
         journal_path: journal_path.display().to_string(),
@@ -828,6 +1004,14 @@ fn next_quarantine_path(journal_path: &Path, offset: u64) -> PathBuf {
         }
         suffix += 1;
     }
+}
+
+/// Computes the lowercase 64-char hex SHA-256 digest of a byte slice.
+#[must_use]
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    encode_hex_lower(&hasher.finalize())
 }
 
 /// Computes the lowercase 64-char hex SHA-256 digest of a file's exact bytes.
@@ -877,24 +1061,30 @@ pub struct SessionManifest {
 }
 
 impl SessionManifest {
-    /// Generates a [`SessionManifest`] for a clean, strictly verified binary journal.
+    /// Generates a [`SessionManifest`] from a single read of a clean, strictly
+    /// verified binary journal (zero TOCTOU between frame scan and SHA-256 digest).
     pub fn from_journal(
         journal_path: impl AsRef<Path>,
         symbol: &Symbol,
         max_depth: Option<usize>,
     ) -> Result<Self, JournalError> {
         let path = journal_path.as_ref();
-        let frames = read_journal_strict(path)?;
-        let (journal_bytes, journal_sha256) = sha256_file_hex(path)?;
+        let bytes = std::fs::read(path)?;
+        let scan = scan_journal_bytes(&bytes)?;
+        if let Some(torn) = scan.torn_tail {
+            return Err(JournalError::TornTailUnrecovered(torn));
+        }
 
+        let journal_bytes = bytes.len() as u64;
+        let journal_sha256 = sha256_bytes_hex(&bytes);
         let journal_file = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("journal.bgj")
             .to_owned();
 
-        let first_seq = frames.first().map(|f| f.seq);
-        let last_seq = frames.last().map(|f| f.seq);
+        let first_seq = scan.frames.first().map(|f| f.seq);
+        let last_seq = scan.frames.last().map(|f| f.seq);
 
         Ok(Self {
             schema_version: MANIFEST_SCHEMA_VERSION,
@@ -903,21 +1093,23 @@ impl SessionManifest {
             max_depth,
             journal_file,
             journal_bytes,
-            frame_count: frames.len() as u64,
+            frame_count: scan.frames.len() as u64,
             first_seq,
             last_seq,
             journal_sha256,
         })
     }
 
-    /// Writes this manifest as formatted JSON and invokes `sync_all()`.
+    /// Writes this manifest as formatted JSON and invokes `sync_all()` + parent dir sync.
     pub fn write_to(&self, path: impl AsRef<Path>) -> Result<(), JournalError> {
+        let path = path.as_ref();
         let json = serde_json::to_string_pretty(self)?;
-        let mut file = File::create(path.as_ref())?;
+        let mut file = File::create(path)?;
         file.write_all(json.as_bytes())?;
         file.write_all(b"\n")?;
         file.flush()?;
         file.sync_all()?;
+        sync_parent_dir(path)?;
         Ok(())
     }
 
@@ -933,15 +1125,26 @@ impl SessionManifest {
                 ),
             });
         }
+        Symbol::parse(&manifest.symbol).map_err(|err| JournalError::ManifestMismatch {
+            detail: format!("invalid symbol in manifest: {err}"),
+        })?;
+        if let Some(0) = manifest.max_depth {
+            return Err(JournalError::ManifestMismatch {
+                detail: "manifest max_depth must be at least 1".to_owned(),
+            });
+        }
         Ok(manifest)
     }
 
-    /// Verifies that `journal_path` strictly matches this manifest's SHA-256 digest,
-    /// byte length, frame count, and sequence bounds.
-    pub fn verify_journal(&self, journal_path: impl AsRef<Path>) -> Result<(), JournalError> {
-        let path = journal_path.as_ref();
-        let (actual_bytes, actual_sha256) = sha256_file_hex(path)?;
-
+    /// Reads `journal_path` once, verifies its exact byte size, SHA-256 digest,
+    /// frame structure, frame count, and sequence range, and returns the exact
+    /// verified [`JournalFrame`]s from those bytes (eliminating TOCTOU reopens).
+    pub fn verify_and_read_journal(
+        &self,
+        journal_path: impl AsRef<Path>,
+    ) -> Result<Vec<JournalFrame>, JournalError> {
+        let bytes = std::fs::read(journal_path.as_ref())?;
+        let actual_bytes = bytes.len() as u64;
         if actual_bytes != self.journal_bytes {
             return Err(JournalError::ManifestMismatch {
                 detail: format!(
@@ -951,6 +1154,7 @@ impl SessionManifest {
             });
         }
 
+        let actual_sha256 = sha256_bytes_hex(&bytes);
         if actual_sha256 != self.journal_sha256 {
             return Err(JournalError::ManifestMismatch {
                 detail: format!(
@@ -960,8 +1164,12 @@ impl SessionManifest {
             });
         }
 
-        let frames = read_journal_strict(path)?;
-        let actual_count = frames.len() as u64;
+        let scan = scan_journal_bytes(&bytes)?;
+        if let Some(torn) = scan.torn_tail {
+            return Err(JournalError::TornTailUnrecovered(torn));
+        }
+
+        let actual_count = scan.frames.len() as u64;
         if actual_count != self.frame_count {
             return Err(JournalError::ManifestMismatch {
                 detail: format!(
@@ -971,8 +1179,8 @@ impl SessionManifest {
             });
         }
 
-        let actual_first = frames.first().map(|f| f.seq);
-        let actual_last = frames.last().map(|f| f.seq);
+        let actual_first = scan.frames.first().map(|f| f.seq);
+        let actual_last = scan.frames.last().map(|f| f.seq);
         if actual_first != self.first_seq || actual_last != self.last_seq {
             return Err(JournalError::ManifestMismatch {
                 detail: format!(
@@ -982,6 +1190,12 @@ impl SessionManifest {
             });
         }
 
+        Ok(scan.frames)
+    }
+
+    /// Verifies that `journal_path` strictly matches this manifest.
+    pub fn verify_journal(&self, journal_path: impl AsRef<Path>) -> Result<(), JournalError> {
+        let _ = self.verify_and_read_journal(journal_path)?;
         Ok(())
     }
 }
@@ -1092,7 +1306,7 @@ mod tests {
         manifest.write_to(&mpath).unwrap();
         let reloaded = SessionManifest::read_from(&mpath).unwrap();
         assert_eq!(reloaded, manifest);
-        reloaded.verify_journal(&jpath).unwrap();
+        assert_eq!(reloaded.verify_and_read_journal(&jpath).unwrap().len(), 4);
 
         // Flipping a single byte in the journal MUST fail manifest verification.
         let mut raw = std::fs::read(&jpath).unwrap();
@@ -1172,25 +1386,24 @@ mod tests {
     }
 
     #[test]
-    fn mid_file_corruption_fails_loudly_and_is_never_silently_truncated() {
+    fn mid_file_corruption_and_inflated_length_fail_loudly_without_truncating() {
         let dir = temp_dir("mid_file");
         let jpath = dir.join("corrupt.bgj");
         let events = sample_events();
 
         let mut writer = JournalWriter::create_new(&jpath, SyncMode::AlwaysFsync).unwrap();
-        let _r0 = writer.append_event(&events[0]).unwrap();
+        let r0 = writer.append_event(&events[0]).unwrap();
         let r1 = writer.append_event(&events[1]).unwrap();
         let _r2 = writer.append_event(&events[2]).unwrap();
         drop(writer);
 
-        // Flip a byte inside frame 1's payload while frame 2 remains intact after it.
-        let mut raw = std::fs::read(&jpath).unwrap();
-        let original_len = raw.len();
-        let target_byte = (r1.offset as usize) + FRAME_HEADER_LEN + 2;
-        raw[target_byte] ^= 0xFF;
-        std::fs::write(&jpath, &raw).unwrap();
+        let clean_bytes = std::fs::read(&jpath).unwrap();
 
-        // Both scan_journal and recover_journal MUST return MidFileCorruption and leave the file untouched!
+        // Case A: Flip a byte inside frame 1's payload while frame 2 remains intact.
+        let mut payload_corrupt = clean_bytes.clone();
+        payload_corrupt[(r1.offset as usize) + FRAME_HEADER_LEN + 2] ^= 0xFF;
+        std::fs::write(&jpath, &payload_corrupt).unwrap();
+
         assert!(matches!(
             scan_journal(&jpath),
             Err(JournalError::MidFileCorruption {
@@ -1205,10 +1418,95 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(
-            std::fs::metadata(&jpath).unwrap().len() as usize,
-            original_len
-        );
+        assert_eq!(std::fs::read(&jpath).unwrap(), payload_corrupt);
+
+        // Case B: Flip bit 11 of frame 0's payload_len so it exceeds EOF while frames 1 & 2 remain intact!
+        let mut len_exceeds_eof = clean_bytes.clone();
+        let len_off = (r0.offset as usize) + 8;
+        let orig_len =
+            u32::from_le_bytes(len_exceeds_eof[len_off..len_off + 4].try_into().unwrap());
+        let inflated = orig_len | (1 << 11); // +2048 bytes > total file length
+        len_exceeds_eof[len_off..len_off + 4].copy_from_slice(&inflated.to_le_bytes());
+        std::fs::write(&jpath, &len_exceeds_eof).unwrap();
+
+        assert!(matches!(
+            scan_journal(&jpath),
+            Err(JournalError::MidFileCorruption {
+                expected_seq: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            recover_journal(&jpath),
+            Err(JournalError::MidFileCorruption {
+                expected_seq: 0,
+                ..
+            })
+        ));
+        assert_eq!(std::fs::read(&jpath).unwrap(), len_exceeds_eof);
+
+        // Case C: Corrupt frame 0's payload_len so frame_end lands at EXACT EOF while frames 1 & 2 remain intact!
+        let mut len_hits_eof = clean_bytes.clone();
+        let exact_eof_len =
+            (len_hits_eof.len() as u32) - (r0.offset as u32) - (FRAME_HEADER_LEN as u32);
+        len_hits_eof[len_off..len_off + 4].copy_from_slice(&exact_eof_len.to_le_bytes());
+        std::fs::write(&jpath, &len_hits_eof).unwrap();
+
+        assert!(matches!(
+            recover_journal(&jpath),
+            Err(JournalError::MidFileCorruption {
+                expected_seq: 0,
+                ..
+            })
+        ));
+        assert_eq!(std::fs::read(&jpath).unwrap(), len_hits_eof);
+
+        // Case D: Frame 0 has inflated length AND frame 1 has damaged CRC, while frame 2 remains intact.
+        // Recovery MUST detect valid later frame seq=2 and refuse destructive truncation!
+        let mut multi_corrupt = clean_bytes;
+        multi_corrupt[len_off..len_off + 4].copy_from_slice(&inflated.to_le_bytes());
+        multi_corrupt[(r1.offset as usize) + 12] ^= 0xFF;
+        std::fs::write(&jpath, &multi_corrupt).unwrap();
+
+        assert!(matches!(
+            scan_journal(&jpath),
+            Err(JournalError::MidFileCorruption {
+                expected_seq: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            recover_journal(&jpath),
+            Err(JournalError::MidFileCorruption {
+                expected_seq: 0,
+                ..
+            })
+        ));
+        assert_eq!(std::fs::read(&jpath).unwrap(), multi_corrupt);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_lock_blocks_concurrent_writer_and_recovery() {
+        let dir = temp_dir("lock");
+        let jpath = dir.join("locked.bgj");
+
+        let writer = JournalWriter::create_new(&jpath, SyncMode::AlwaysFsync).unwrap();
+        assert!(matches!(
+            JournalWriter::open_append(&jpath, SyncMode::AlwaysFsync),
+            Err(JournalError::Locked { .. })
+        ));
+        assert!(matches!(
+            recover_journal(&jpath),
+            Err(JournalError::Locked { .. })
+        ));
+
+        drop(writer);
+        // Once released, both open_append and recover succeed cleanly.
+        let report = recover_journal(&jpath).unwrap();
+        assert_eq!(report.valid_frames, 0);
+        let _reopened = JournalWriter::open_append(&jpath, SyncMode::AlwaysFsync).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

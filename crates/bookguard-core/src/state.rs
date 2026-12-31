@@ -243,18 +243,25 @@ impl EngineConfig {
 
 /// Pure synchronous, deterministic L2 book integrity state machine.
 ///
-/// Safety invariant:
+/// Safety invariants:
 /// - `StepOutcome.emitted_quote` is `Some(_)` **only** when the resulting state is
 ///   [`HealthState::Live`].
 /// - [`BookEngine::current_quote`] returns `Some(_)` **only** while [`HealthState::Live`].
 /// - On any invalidation or disconnect, internal book levels and cached quote state
 ///   are cleared immediately so untrustworthy book data cannot leak downstream.
+/// - A monotonic `high_water_receipt` prevents backwards ticks from bypassing staleness
+///   and prevents stale historical snapshots from being accepted after a resync request.
 #[derive(Debug, Clone)]
 pub struct BookEngine {
     config: EngineConfig,
     book: OrderBook,
     state: HealthState,
+    /// Receipt timestamp of the last verified market update (`Snapshot` or `Delta`),
+    /// used strictly to evaluate feed staleness while `Live`.
     last_valid_receipt: Option<ReceiptTimeNs>,
+    /// Monotonic receipt-time high-water mark for the active connection session.
+    /// Rejects backwards ticks and snapshots predating `Connect`/`RequestResync`.
+    high_water_receipt: Option<ReceiptTimeNs>,
     last_quote: Option<Quote>,
     stats: EngineStats,
     transitions: Vec<StateTransition>,
@@ -269,6 +276,7 @@ impl BookEngine {
             book,
             state: HealthState::Disconnected,
             last_valid_receipt: None,
+            high_water_receipt: None,
             last_quote: None,
             stats: EngineStats::default(),
             transitions: Vec::new(),
@@ -329,12 +337,14 @@ impl BookEngine {
                 if self.state == HealthState::Disconnected {
                     self.reset_book_state();
                     self.last_valid_receipt = None;
+                    self.high_water_receipt = Some(at);
                     transition = Some(self.transition_to(seq, at, HealthState::Syncing, "connect"));
                 }
             }
             EngineEvent::Disconnect { at, reason } => {
                 self.reset_book_state();
                 self.last_valid_receipt = None;
+                self.high_water_receipt = None;
                 if self.state != HealthState::Disconnected {
                     transition = Some(self.transition_to(
                         seq,
@@ -345,6 +355,9 @@ impl BookEngine {
                 }
             }
             EngineEvent::RequestResync { at } => {
+                if self.state != HealthState::Disconnected {
+                    self.advance_high_water(at);
+                }
                 if matches!(
                     self.state,
                     HealthState::Invalidated(_) | HealthState::Live | HealthState::Syncing
@@ -355,10 +368,17 @@ impl BookEngine {
                 }
             }
             EngineEvent::Tick { now } => {
-                if self.state.is_live()
-                    && let Some(reason) = self.check_staleness(now)
-                {
-                    transition = Some(self.invalidate(seq, now, reason));
+                if self.state.is_live() {
+                    if let Err(reason) = self.check_monotonic_receipt(now) {
+                        transition = Some(self.invalidate(seq, now, reason));
+                    } else {
+                        self.advance_high_water(now);
+                        if let Some(reason) = self.check_staleness(now) {
+                            transition = Some(self.invalidate(seq, now, reason));
+                        }
+                    }
+                } else if self.state != HealthState::Disconnected {
+                    self.advance_high_water(now);
                 }
             }
             EngineEvent::Snapshot {
@@ -370,15 +390,8 @@ impl BookEngine {
             } => match self.state {
                 HealthState::Syncing | HealthState::Resyncing | HealthState::Live => {
                     let was_resyncing = self.state == HealthState::Resyncing;
-                    let check_monotonic = self.state.is_live();
-                    match self.apply_and_verify_snapshot(
-                        &symbol,
-                        timestamps,
-                        bids,
-                        asks,
-                        checksum,
-                        check_monotonic,
-                    ) {
+                    match self.apply_and_verify_snapshot(&symbol, timestamps, bids, asks, checksum)
+                    {
                         Ok(quote) => {
                             self.stats.snapshots_applied += 1;
                             if was_resyncing {
@@ -398,11 +411,13 @@ impl BookEngine {
                                 ));
                             }
                             self.last_valid_receipt = Some(timestamps.receipt);
+                            self.advance_high_water(timestamps.receipt);
                             self.last_quote = Some(quote.clone());
                             self.stats.quotes_emitted += 1;
                             emitted_quote = Some(quote);
                         }
                         Err(reason) => {
+                            self.advance_high_water(timestamps.receipt);
                             transition = Some(self.invalidate(seq, timestamps.receipt, reason));
                             self.stats.quotes_suppressed += 1;
                             suppressed = true;
@@ -410,6 +425,9 @@ impl BookEngine {
                     }
                 }
                 HealthState::Disconnected | HealthState::Invalidated(_) => {
+                    if self.state != HealthState::Disconnected {
+                        self.advance_high_water(timestamps.receipt);
+                    }
                     self.stats.quotes_suppressed += 1;
                     suppressed = true;
                 }
@@ -426,17 +444,22 @@ impl BookEngine {
                         Ok(quote) => {
                             self.stats.deltas_applied += 1;
                             self.last_valid_receipt = Some(timestamps.receipt);
+                            self.advance_high_water(timestamps.receipt);
                             self.last_quote = Some(quote.clone());
                             self.stats.quotes_emitted += 1;
                             emitted_quote = Some(quote);
                         }
                         Err(reason) => {
+                            self.advance_high_water(timestamps.receipt);
                             transition = Some(self.invalidate(seq, timestamps.receipt, reason));
                             self.stats.quotes_suppressed += 1;
                             suppressed = true;
                         }
                     }
                 } else {
+                    if self.state != HealthState::Disconnected {
+                        self.advance_high_water(timestamps.receipt);
+                    }
                     self.stats.quotes_suppressed += 1;
                     suppressed = true;
                 }
@@ -465,7 +488,6 @@ impl BookEngine {
         bids: Vec<Level>,
         asks: Vec<Level>,
         checksum: u32,
-        check_monotonic: bool,
     ) -> Result<Quote, InvalidationReason> {
         if *symbol != self.config.symbol {
             return Err(InvalidationReason::SymbolMismatch {
@@ -474,9 +496,9 @@ impl BookEngine {
             });
         }
 
-        if check_monotonic {
-            self.check_monotonic_receipt(timestamps.receipt)?;
-        }
+        // Always enforce receipt-time monotonicity against the session high-water mark
+        // so stale snapshots predating a Tick or RequestResync cannot masquerade as fresh.
+        self.check_monotonic_receipt(timestamps.receipt)?;
 
         self.book.apply_snapshot(bids, asks).map_err(|err| {
             InvalidationReason::InvalidSnapshot {
@@ -550,8 +572,15 @@ impl BookEngine {
         })
     }
 
+    fn advance_high_water(&mut self, at: ReceiptTimeNs) {
+        self.high_water_receipt = Some(match self.high_water_receipt {
+            Some(prev) => prev.max(at),
+            None => at,
+        });
+    }
+
     fn check_monotonic_receipt(&self, current: ReceiptTimeNs) -> Result<(), InvalidationReason> {
-        if let Some(previous) = self.last_valid_receipt
+        if let Some(previous) = self.high_water_receipt
             && current < previous
         {
             return Err(InvalidationReason::NonMonotonicReceiptTime { previous, current });
@@ -829,9 +858,27 @@ mod tests {
         assert!(engine.current_quote().is_none());
         assert_eq!(engine.stats().stale_events, 1);
 
-        // RequestResync + fresh Snapshot at t = 8s succeeds (must NOT be rejected as stale relative to t = 1s).
+        // RequestResync at t = 7.5s, then a stale historical snapshot timestamped 1s MUST be rejected!
         engine.process(EngineEvent::RequestResync {
             at: ReceiptTimeNs::new(7_500_000_000),
+        });
+        let stale_resync_snap = engine.process(EngineEvent::Snapshot {
+            symbol: sym("BTC/USD"),
+            timestamps: ts(1_000),
+            bids: bids.clone(),
+            asks: asks.clone(),
+            checksum: crc,
+        });
+        assert!(matches!(
+            stale_resync_snap.state,
+            HealthState::Invalidated(InvalidationReason::NonMonotonicReceiptTime { .. })
+        ));
+        assert!(stale_resync_snap.emitted_quote.is_none());
+        assert!(engine.current_quote().is_none());
+
+        // RequestResync at t = 7.6s + genuinely fresh Snapshot at t = 8s succeeds!
+        engine.process(EngineEvent::RequestResync {
+            at: ReceiptTimeNs::new(7_600_000_000),
         });
         let recovered = engine.process(EngineEvent::Snapshot {
             symbol: sym("BTC/USD"),
@@ -857,6 +904,77 @@ mod tests {
         ));
         assert!(late_delta.emitted_quote.is_none());
         assert_eq!(engine.stats().stale_events, 2);
+    }
+
+    #[test]
+    fn backwards_tick_invalidates_instead_of_bypassing_staleness_guard() {
+        let mut engine = make_engine();
+        engine.process(EngineEvent::Connect {
+            at: ReceiptTimeNs::new(0),
+        });
+
+        let bids = vec![lvl("100.00", "1.0")];
+        let asks = vec![lvl("101.00", "1.0")];
+        let crc = crc_for(&bids, &asks, Some(10));
+
+        assert!(
+            engine
+                .process(EngineEvent::Snapshot {
+                    symbol: sym("BTC/USD"),
+                    timestamps: ts(2_000),
+                    bids,
+                    asks,
+                    checksum: crc,
+                })
+                .state
+                .is_live()
+        );
+
+        let backwards_tick = engine.process(EngineEvent::Tick {
+            now: ReceiptTimeNs::new(1_000_000_000),
+        });
+        assert!(matches!(
+            backwards_tick.state,
+            HealthState::Invalidated(InvalidationReason::NonMonotonicReceiptTime { .. })
+        ));
+        assert!(backwards_tick.emitted_quote.is_none());
+        assert!(engine.current_quote().is_none());
+    }
+
+    #[test]
+    fn repeated_resync_requests_advance_high_water_and_reject_older_snapshot() {
+        let mut engine = make_engine();
+        engine.process(EngineEvent::Connect {
+            at: ReceiptTimeNs::new(50_000_000),
+        });
+        engine.process(EngineEvent::RequestResync {
+            at: ReceiptTimeNs::new(100_000_000),
+        });
+        // Repeated resync request while already Resyncing must advance high-water mark to 200ms.
+        let repeat = engine.process(EngineEvent::RequestResync {
+            at: ReceiptTimeNs::new(200_000_000),
+        });
+        assert_eq!(repeat.state, HealthState::Resyncing);
+        assert!(repeat.transition.is_none());
+
+        let bids = vec![lvl("100.00", "1.0")];
+        let asks = vec![lvl("101.00", "1.0")];
+        let crc = crc_for(&bids, &asks, Some(10));
+
+        // Snapshot at 150ms predates the 200ms resync request and MUST be rejected.
+        let stale = engine.process(EngineEvent::Snapshot {
+            symbol: sym("BTC/USD"),
+            timestamps: ts(150),
+            bids,
+            asks,
+            checksum: crc,
+        });
+        assert!(matches!(
+            stale.state,
+            HealthState::Invalidated(InvalidationReason::NonMonotonicReceiptTime { .. })
+        ));
+        assert!(stale.emitted_quote.is_none());
+        assert!(engine.current_quote().is_none());
     }
 
     #[test]

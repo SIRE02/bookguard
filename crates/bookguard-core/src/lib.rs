@@ -11,6 +11,7 @@ pub mod checksum;
 pub mod decimal;
 pub mod error;
 pub mod journal;
+pub mod replay;
 pub mod state;
 pub mod time;
 
@@ -24,7 +25,12 @@ pub use error::BookError;
 pub use journal::{
     FrameReceipt, JournalError, JournalFrame, JournalRecord, JournalScan, JournalWriter,
     RecoveryReport, SessionManifest, SyncMode, TornTailInfo, TornTailReason, WireLevel,
-    frame_crc32, read_journal_strict, recover_journal, scan_journal, sha256_file_hex,
+    frame_crc32, read_journal_strict, recover_journal, scan_journal, scan_journal_bytes,
+    sha256_bytes_hex, sha256_file_hex,
+};
+pub use replay::{
+    ReplayError, ReplayQuoteSummary, ReplayReport, ReplayStats, ReplayTransition,
+    load_jsonl_records, replay_events, replay_journal, replay_jsonl, replay_path,
 };
 pub use state::{
     BookEngine, EngineConfig, EngineEvent, EngineStats, HealthState, InvalidationReason, Quote,

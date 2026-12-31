@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
-use bookguard_core::BuildInfo;
+use bookguard_core::{
+    BuildInfo, EngineConfig, SessionManifest, Symbol, recover_journal, replay_path,
+};
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GIT_SHA: &str = env!("BOOKGUARD_GIT_SHA");
@@ -14,6 +18,9 @@ BookGuard — deterministic market-data integrity & L2 order-book engine
 
 Usage:
   bookguard [OPTIONS]
+  bookguard replay <PATH> [--manifest <MANIFEST>] [--symbol <SYM>] [--depth <N>] [--stale-ms <MS>] [--json]
+  bookguard recover <JOURNAL> [--json]
+  bookguard verify-manifest <MANIFEST> <JOURNAL>
 
 Options:
   -V, --version   Print version and source revision metadata
@@ -41,11 +48,176 @@ fn dispatch(args: &[String]) -> Result<String, String> {
             Ok(build_info().format_version_line())
         }
         [flag] if flag == "--help" || flag == "-h" || flag == "help" => Ok(HELP_TEXT.to_owned()),
+        [cmd, rest @ ..] if cmd == "replay" => run_replay(rest),
+        [cmd, rest @ ..] if cmd == "recover" => run_recover(rest),
+        [cmd, rest @ ..] if cmd == "verify-manifest" => run_verify_manifest(rest),
         other => Err(format!(
             "bookguard: unrecognized arguments: {}\nRun `bookguard --help` for usage.",
             other.join(" ")
         )),
     }
+}
+
+fn run_replay(args: &[String]) -> Result<String, String> {
+    let mut input_path: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut symbol_raw: Option<String> = None;
+    let mut depth_opt: Option<Option<usize>> = None;
+    let mut stale_ms: u64 = 5_000;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "bookguard replay: --manifest requires a path".to_owned())?;
+                manifest_path = Some(PathBuf::from(val));
+            }
+            "--symbol" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "bookguard replay: --symbol requires a value".to_owned())?;
+                symbol_raw = Some(val.clone());
+            }
+            "--depth" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "bookguard replay: --depth requires a value".to_owned())?;
+                if val.eq_ignore_ascii_case("unbounded") {
+                    depth_opt = Some(None);
+                } else {
+                    let parsed: usize = val
+                        .parse()
+                        .map_err(|_| format!("bookguard replay: invalid --depth value {val:?}"))?;
+                    depth_opt = Some(Some(parsed));
+                }
+            }
+            "--stale-ms" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "bookguard replay: --stale-ms requires a value".to_owned())?;
+                stale_ms = val
+                    .parse()
+                    .map_err(|_| format!("bookguard replay: invalid --stale-ms value {val:?}"))?;
+            }
+            "--json" => {
+                as_json = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("bookguard replay: unknown option {other:?}"));
+            }
+            path_arg => {
+                if input_path.is_some() {
+                    return Err(format!(
+                        "bookguard replay: unexpected extra positional argument {path_arg:?}"
+                    ));
+                }
+                input_path = Some(PathBuf::from(path_arg));
+            }
+        }
+        i += 1;
+    }
+
+    let path = input_path.ok_or_else(|| "bookguard replay: missing <PATH> argument".to_owned())?;
+
+    // If a manifest is supplied and symbol/depth were not explicitly overridden, inherit them.
+    let manifest_meta = match &manifest_path {
+        Some(mpath) => {
+            Some(SessionManifest::read_from(mpath).map_err(|e| format!("bookguard replay: {e}"))?)
+        }
+        None => None,
+    };
+
+    let sym_str = symbol_raw
+        .or_else(|| manifest_meta.as_ref().map(|m| m.symbol.clone()))
+        .unwrap_or_else(|| "BTC/USD".to_owned());
+    let symbol = Symbol::parse(&sym_str).map_err(|e| format!("bookguard replay: {e}"))?;
+
+    let max_depth = match depth_opt {
+        Some(explicit) => explicit,
+        None => manifest_meta.as_ref().map_or(Some(10), |m| m.max_depth),
+    };
+
+    let config = EngineConfig::new(symbol, max_depth, Duration::from_millis(stale_ms));
+    let report = replay_path(config, &path, manifest_path.as_deref())
+        .map_err(|e| format!("bookguard replay: {e}"))?;
+
+    if as_json {
+        serde_json::to_string_pretty(&report).map_err(|e| format!("bookguard replay: {e}"))
+    } else {
+        Ok(report.format_text())
+    }
+}
+
+fn run_recover(args: &[String]) -> Result<String, String> {
+    let mut journal_path: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            other if other.starts_with('-') => {
+                return Err(format!("bookguard recover: unknown option {other:?}"));
+            }
+            path_arg => {
+                if journal_path.is_some() {
+                    return Err(format!(
+                        "bookguard recover: unexpected extra argument {path_arg:?}"
+                    ));
+                }
+                journal_path = Some(PathBuf::from(path_arg));
+            }
+        }
+    }
+
+    let path =
+        journal_path.ok_or_else(|| "bookguard recover: missing <JOURNAL> argument".to_owned())?;
+    let report = recover_journal(&path).map_err(|e| format!("bookguard recover: {e}"))?;
+
+    if as_json {
+        serde_json::to_string_pretty(&report).map_err(|e| format!("bookguard recover: {e}"))
+    } else if report.truncated_bytes == 0 {
+        Ok(format!(
+            "clean journal: {} ({} valid frames, {} bytes, 0 truncated)",
+            report.journal_path, report.valid_frames, report.valid_bytes
+        ))
+    } else {
+        Ok(format!(
+            "recovered journal: {} ({} valid frames, {} valid bytes, {} truncated bytes quarantined to {})",
+            report.journal_path,
+            report.valid_frames,
+            report.valid_bytes,
+            report.truncated_bytes,
+            report.quarantine_path.as_deref().unwrap_or("<none>")
+        ))
+    }
+}
+
+fn run_verify_manifest(args: &[String]) -> Result<String, String> {
+    if args.len() != 2 {
+        return Err(
+            "bookguard verify-manifest: expected <MANIFEST> <JOURNAL> arguments".to_owned(),
+        );
+    }
+    let manifest_path = Path::new(&args[0]);
+    let journal_path = Path::new(&args[1]);
+
+    let manifest = SessionManifest::read_from(manifest_path)
+        .map_err(|e| format!("bookguard verify-manifest: {e}"))?;
+    manifest
+        .verify_journal(journal_path)
+        .map_err(|e| format!("bookguard verify-manifest: {e}"))?;
+
+    Ok(format!(
+        "OK: manifest verified ({} frames, {} bytes, sha256={})",
+        manifest.frame_count, manifest.journal_bytes, manifest.journal_sha256
+    ))
 }
 
 fn main() -> ExitCode {
@@ -89,6 +261,9 @@ mod tests {
 
         let help = dispatch(&["--help".to_owned()]).expect("--help should succeed");
         assert!(help.contains("Usage:"));
+        assert!(help.contains("replay"));
+        assert!(help.contains("recover"));
+        assert!(help.contains("verify-manifest"));
     }
 
     #[test]
