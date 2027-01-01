@@ -26,3 +26,7 @@ cargo run --locked --offline -p bookguard-cli -- live --symbol BTC/USD --depth 1
 Start with the [roadmap](PLAN.md), [project context](docs/PROJECT-CONTEXT.md), [P01 foundation record](docs/phases/P01-foundation.md), [P02 state/journal/replay record](docs/phases/P02-state-journal-replay.md), [P03 faults/proptest/demo record](docs/phases/P03-faults-proptest-demo.md), [P04 live/benchmarks record](docs/phases/P04-live-adapter-benchmarks.md), and [working agreement](AGENTS.md). The [Git and release policy](docs/workflow.md) defines the branch, review, and reproducibility rules.
 
 Read-only public market data only. No broker credentials, order execution, or redistributed exchange captures in Git. Offline tests and demos run on deterministic synthetic fixtures with zero network access.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
